@@ -12,7 +12,7 @@ fi
 MODEL="${MODEL:-/home/yank/gguf/GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 MTP="${MTP:-auto}"
 CTX="${CTX:-131072}"
-KV_CACHE="${KV_CACHE:-q8_0}"
+KV_CACHE="${KV_CACHE:-tq4}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 SPEC="${SPEC:-mtp}"

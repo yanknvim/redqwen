@@ -20,7 +20,7 @@ static void print_usage(const char* argv0) {
         "  --mtp <path|self>      Path to MTP blk.40 GGUF, or 'self' for in-file blk.40\n"
         "  --no-mtp               Disable MTP speculative decoding\n"
         "  --ctx <int>            Context length (default: 131072)\n"
-        "  --kv-cache <type>      KV cache quantization: q8_0, tq4, tq3 (default: q8_0)\n"
+        "  --kv-cache <type>      KV cache quantization: q8_0, tq4, tq3 (default: tq4)\n"
         "  --threads <int>        CPU AVX-512 MoE threads (default: 8)\n"
         "  --draft-max <int>      MTP draft tokens per step (default: 3)\n"
         "  --spec-min-p <float>   MTP confidence threshold for early stop (default: 0.5, 0=off)\n"

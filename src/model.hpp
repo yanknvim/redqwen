@@ -163,7 +163,7 @@ struct EngineOptions {
     int   draft_max = 3;
     float spec_min_p = 0.5f;      // Strata-style MTP confidence threshold (0 = always draft full draft_max)
     bool  enable_prompt_lookup = true; // Strata-style zero-cost prompt-lookup drafting
-    KvCacheType kv_cache_type = KvCacheType::Q8_0; // KV cache format: q8_0, tq4, tq3
+    KvCacheType kv_cache_type = KvCacheType::TQ4; // KV cache format: q8_0, tq4, tq3
     std::string hot_experts_file; // Optional pre-calibrated expert frequency table
 };
 
