@@ -3643,6 +3643,324 @@ __device__ __forceinline__ void quantize_256_to_q8_0(const float* src, block_q8_
     }
 }
 
+__device__ __forceinline__ uint16_t d_fp32_to_fp16(float x) {
+    __half h = __float2half(x);
+    uint16_t bits;
+    memcpy(&bits, &h, 2);
+    return bits;
+}
+
+// ============================================================================
+// TurboQuant (arXiv:2504.19874) Wave32 In-Register WHT + Lloyd-Max + 1-bit QJL
+// Exact d=256 sphere Lloyd-Max centroids (sign-magnitude encoding) & 2-stage WHT
+// ============================================================================
+static constexpr float TQ_QJL_SCALE = 0.07825567f; // E[||g||_2] / (256 * sqrt(2/pi))
+
+// Deterministic SHA-256 nothing-up-my-sleeve 256-bit sign flip masks (8 x 32 bits)
+__device__ __forceinline__ float d_apply_sign_bit(float x, uint32_t mask, int lane) {
+    uint32_t bits = __float_as_uint(x);
+    uint32_t flip = (~(mask >> lane) & 1u) << 31;
+    return __uint_as_float(bits ^ flip);
+}
+
+__device__ __forceinline__ void d_wht256_inplace(float v[8], int lane) {
+    // 3 intra-lane butterfly stages (H_8 across blk = 0..7)
+    float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    float a4 = v[4] + v[5], a5 = v[4] - v[5];
+    float a6 = v[6] + v[7], a7 = v[6] - v[7];
+
+    v[0] = a0 + a2; v[2] = a0 - a2;
+    v[1] = a1 + a3; v[3] = a1 - a3;
+    v[4] = a4 + a6; v[6] = a4 - a6;
+    v[5] = a5 + a7; v[7] = a5 - a7;
+
+    a0 = v[0] + v[4]; a4 = v[0] - v[4];
+    a1 = v[1] + v[5]; a5 = v[1] - v[5];
+    a2 = v[2] + v[6]; a6 = v[2] - v[6];
+    a3 = v[3] + v[7]; a7 = v[3] - v[7];
+    v[0] = a0; v[1] = a1; v[2] = a2; v[3] = a3;
+    v[4] = a4; v[5] = a5; v[6] = a6; v[7] = a7;
+
+    // 5 inter-lane butterfly stages (H_32 across lane = 0..31) with 8x ILP
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        bool neg = (lane & off) != 0;
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            float o = __shfl_xor(v[blk], off, 32);
+            v[blk] = neg ? (o - v[blk]) : (v[blk] + o);
+        }
+    }
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) v[blk] *= 0.0625f; // 1 / sqrt(256)
+}
+
+__device__ __forceinline__ void d_tq_apply_signs(float v[8], int lane,
+                                                 uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3,
+                                                 uint32_t m4, uint32_t m5, uint32_t m6, uint32_t m7) {
+    v[0] = d_apply_sign_bit(v[0], m0, lane);
+    v[1] = d_apply_sign_bit(v[1], m1, lane);
+    v[2] = d_apply_sign_bit(v[2], m2, lane);
+    v[3] = d_apply_sign_bit(v[3], m3, lane);
+    v[4] = d_apply_sign_bit(v[4], m4, lane);
+    v[5] = d_apply_sign_bit(v[5], m5, lane);
+    v[6] = d_apply_sign_bit(v[6], m6, lane);
+    v[7] = d_apply_sign_bit(v[7], m7, lane);
+}
+
+// Primary orthogonal rotation R = H~ * D2 * H~ * D1
+__device__ __forceinline__ void d_tq_rot_R(float v[8], int lane) {
+    d_tq_apply_signs(v, lane,
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u);
+    d_wht256_inplace(v, lane);
+    d_tq_apply_signs(v, lane,
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u);
+    d_wht256_inplace(v, lane);
+}
+
+// Exact inverse orthogonal rotation R^T = D1 * H~ * D2 * H~
+__device__ __forceinline__ void d_tq_rot_R_inv(float v[8], int lane) {
+    d_wht256_inplace(v, lane);
+    d_tq_apply_signs(v, lane,
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u);
+    d_wht256_inplace(v, lane);
+    d_tq_apply_signs(v, lane,
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u);
+}
+
+// Independent orthogonal QJL projection R_qjl = H~ * D4 * H~ * D3
+__device__ __forceinline__ void d_tq_rot_QJL(float v[8], int lane) {
+    d_tq_apply_signs(v, lane,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u);
+    d_wht256_inplace(v, lane);
+    d_tq_apply_signs(v, lane,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau);
+    d_wht256_inplace(v, lane);
+}
+
+// Sign-magnitude Lloyd-Max (d=256 sphere) quantize/dequantize helpers
+__device__ __forceinline__ uint32_t d_tq_quant_b2(float z, float& c_out) {
+    float az = fabsf(z);
+    uint32_t m = (az > 0.9802519f) ? 1u : 0u;
+    float mag  = m ? 1.5078594f : 0.4526443f;
+    bool pos   = (z >= 0.0f);
+    c_out = pos ? mag : -mag;
+    return (pos ? 2u : 0u) | m;
+}
+
+__device__ __forceinline__ float d_tq_dequant_b2(uint32_t idx) {
+    float mag = (idx & 1u) ? 1.5078594f : 0.4526443f;
+    return (idx & 2u) ? mag : -mag;
+}
+
+__device__ __forceinline__ float d_tq_dequant_b3_mag(uint32_t m) {
+    float v01 = (m & 1u) ? 0.7548701f : 0.2448379f;
+    float v23 = (m & 1u) ? 2.1419126f : 1.3405063f;
+    return (m & 2u) ? v23 : v01;
+}
+
+__device__ __forceinline__ uint32_t d_tq_quant_b3(float z, float& c_out) {
+    float az = fabsf(z);
+    uint32_t m = (az > 1.0476882f) ? ((az > 1.7412095f) ? 3u : 2u)
+                                   : ((az > 0.4998540f) ? 1u : 0u);
+    float mag = d_tq_dequant_b3_mag(m);
+    bool pos  = (z >= 0.0f);
+    c_out = pos ? mag : -mag;
+    return (pos ? 4u : 0u) | m;
+}
+
+__device__ __forceinline__ float d_tq_dequant_b3(uint32_t idx) {
+    float mag = d_tq_dequant_b3_mag(idx & 3u);
+    return (idx & 4u) ? mag : -mag;
+}
+
+__device__ __forceinline__ uint32_t d_tq_quant_b4(float z) {
+    float az = fabsf(z);
+    uint32_t m;
+    if (az > 1.0966586f) {
+        if (az > 1.8351257f) m = (az > 2.3847461f) ? 7u : 6u;
+        else                 m = (az > 1.4324227f) ? 5u : 4u;
+    } else {
+        if (az > 0.5217715f) m = (az > 0.7981731f) ? 3u : 2u;
+        else                 m = (az > 0.2580020f) ? 1u : 0u;
+    }
+    return ((z >= 0.0f) ? 8u : 0u) | m;
+}
+
+__device__ __forceinline__ float d_tq_b4_lut_val(int lane) {
+    constexpr float C4_POS[8] = {
+        0.1283140f, 0.3876900f, 0.6558529f, 0.9404933f,
+        1.2528239f, 1.6120214f, 2.0582300f, 2.7112622f
+    };
+    return C4_POS[lane & 7];
+}
+
+__device__ __forceinline__ void quantize_256_to_tq4_k(const float* src, block_tq4_k* dst, int lane) {
+    float v[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float x = src[blk * 32 + lane];
+        v[blk] = x;
+        ss = fmaf(x, x, ss);
+    }
+    float gamma = sqrtf(warp_sum(ss));
+    uint16_t gamma_h = d_fp32_to_fp16(gamma);
+    float gamma_q = d_fp16_to_fp32(gamma_h);
+
+    d_tq_rot_R(v, lane);
+
+    float inv_sc = (gamma_q > 0.0f) ? (16.0f / gamma_q) : 0.0f;
+    float sc     = gamma_q * 0.0625f;
+
+    uint32_t packed = 0u;
+    float res[8];
+    float rs = 0.0f;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float c;
+        uint32_t idx = d_tq_quant_b3(v[blk] * inv_sc, c);
+        packed |= (idx << (blk * 3));
+        float r = v[blk] - sc * c;
+        res[blk] = r;
+        rs = fmaf(r, r, rs);
+    }
+    float rho = (gamma_q > 0.0f) ? sqrtf(warp_sum(rs)) : 0.0f;
+    uint16_t rho_h = d_fp32_to_fp16(rho);
+
+    d_tq_rot_QJL(res, lane);
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        if (res[blk] >= 0.0f) packed |= (1u << (24 + blk));
+    }
+
+    if (lane == 0) {
+        dst->gamma = gamma_h;
+        dst->rho   = rho_h;
+    }
+    dst->packed[lane] = packed;
+}
+
+__device__ __forceinline__ void quantize_256_to_tq4_v(const float* src, block_tq4_v* dst, int lane) {
+    float v[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float x = src[blk * 32 + lane];
+        v[blk] = x;
+        ss = fmaf(x, x, ss);
+    }
+    float gamma = sqrtf(warp_sum(ss));
+    uint16_t gamma_h = d_fp32_to_fp16(gamma);
+    float gamma_q = d_fp16_to_fp32(gamma_h);
+
+    d_tq_rot_R(v, lane);
+
+    float inv_sc = (gamma_q > 0.0f) ? (16.0f / gamma_q) : 0.0f;
+    uint32_t packed = 0u;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        uint32_t idx = d_tq_quant_b4(v[blk] * inv_sc);
+        packed |= (idx << (blk * 4));
+    }
+
+    if (lane == 0) {
+        dst->gamma = gamma_h;
+        dst->pad   = 0;
+    }
+    dst->packed[lane] = packed;
+}
+
+__device__ __forceinline__ void quantize_256_to_tq3_k(const float* src, block_tq3_k* dst, int lane) {
+    float v[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float x = src[blk * 32 + lane];
+        v[blk] = x;
+        ss = fmaf(x, x, ss);
+    }
+    float gamma = sqrtf(warp_sum(ss));
+    uint16_t gamma_h = d_fp32_to_fp16(gamma);
+    float gamma_q = d_fp16_to_fp32(gamma_h);
+
+    d_tq_rot_R(v, lane);
+
+    float inv_sc = (gamma_q > 0.0f) ? (16.0f / gamma_q) : 0.0f;
+    float sc     = gamma_q * 0.0625f;
+
+    uint32_t mse_w = 0u;
+    float res[8];
+    float rs = 0.0f;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float c;
+        uint32_t idx = d_tq_quant_b2(v[blk] * inv_sc, c);
+        mse_w |= (idx << (blk * 2));
+        float r = v[blk] - sc * c;
+        res[blk] = r;
+        rs = fmaf(r, r, rs);
+    }
+    float rho = (gamma_q > 0.0f) ? sqrtf(warp_sum(rs)) : 0.0f;
+    uint16_t rho_h = d_fp32_to_fp16(rho);
+
+    d_tq_rot_QJL(res, lane);
+    uint32_t qjl_b = 0u;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        if (res[blk] >= 0.0f) qjl_b |= (1u << blk);
+    }
+
+    if (lane == 0) {
+        dst->gamma = gamma_h;
+        dst->rho   = rho_h;
+    }
+    dst->mse[lane] = (uint16_t)mse_w;
+    dst->qjl[lane] = (uint8_t)qjl_b;
+}
+
+__device__ __forceinline__ void quantize_256_to_tq3_v(const float* src, block_tq3_v* dst, int lane) {
+    float v[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float x = src[blk * 32 + lane];
+        v[blk] = x;
+        ss = fmaf(x, x, ss);
+    }
+    float gamma = sqrtf(warp_sum(ss));
+    uint16_t gamma_h = d_fp32_to_fp16(gamma);
+    float gamma_q = d_fp16_to_fp32(gamma_h);
+
+    d_tq_rot_R(v, lane);
+
+    float inv_sc = (gamma_q > 0.0f) ? (16.0f / gamma_q) : 0.0f;
+    uint32_t lo_w = 0u;
+    uint32_t hi_b = 0u;
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        float c_unused;
+        uint32_t idx = d_tq_quant_b3(v[blk] * inv_sc, c_unused);
+        lo_w |= ((idx & 3u) << (blk * 2));
+        if (idx & 4u) hi_b |= (1u << blk);
+    }
+
+    if (lane == 0) {
+        dst->gamma = gamma_h;
+        dst->pad   = 0;
+    }
+    dst->lo[lane] = (uint16_t)lo_w;
+    dst->hi[lane] = (uint8_t)hi_b;
+}
+
+template <KvCacheType KV_T>
 __global__ void k_qsa_qkv_prep(
     const float* __restrict__ qcur_full, // [B, 16 * 512]
     const float* __restrict__ k_in,      // [B, 2 * 256]
@@ -3651,8 +3969,8 @@ __global__ void k_qsa_qkv_prep(
     const float* __restrict__ k_norm_w,  // [256]
     float* __restrict__ q_out,           // [B, 16, 256]
     float* __restrict__ gate_out,        // [B, 16, 256]
-    block_q8_0* __restrict__ k_cache,    // [max_ctx, 2, 8]
-    block_q8_0* __restrict__ v_cache,    // [max_ctx, 2, 8]
+    void* __restrict__ k_cache,          // [max_ctx, 2, ...]
+    void* __restrict__ v_cache,          // [max_ctx, 2, ...]
     int pos_start_val, const DynamicStepParams* d_dyn, int B, float eps, float rope_theta) {
     int pos_start = d_dyn ? d_dyn->pos_start : pos_start_val;
     int gw   = blockIdx.x;
@@ -3703,13 +4021,31 @@ __global__ void k_qsa_qkv_prep(
         __syncwarp();
         apply_imrope_64_inplace(smem, pos, rope_theta, lane);
         __syncwarp();
-        block_q8_0* kdst = k_cache + ((size_t)pos * 2 + h) * 8;
-        quantize_256_to_q8_0(smem, kdst, lane);
+        size_t slot = (size_t)pos * 2 + h;
+        if constexpr (KV_T == KvCacheType::Q8_0) {
+            block_q8_0* kdst = reinterpret_cast<block_q8_0*>(k_cache) + slot * 8;
+            quantize_256_to_q8_0(smem, kdst, lane);
+        } else if constexpr (KV_T == KvCacheType::TQ4) {
+            block_tq4_k* kdst = reinterpret_cast<block_tq4_k*>(k_cache) + slot;
+            quantize_256_to_tq4_k(smem, kdst, lane);
+        } else {
+            block_tq3_k* kdst = reinterpret_cast<block_tq3_k*>(k_cache) + slot;
+            quantize_256_to_tq3_k(smem, kdst, lane);
+        }
     } else {
         int h = w - 18;
         const float* v_src = v_in + ((size_t)b * 2 + h) * 256;
-        block_q8_0* vdst = v_cache + ((size_t)pos * 2 + h) * 8;
-        quantize_256_to_q8_0(v_src, vdst, lane);
+        size_t slot = (size_t)pos * 2 + h;
+        if constexpr (KV_T == KvCacheType::Q8_0) {
+            block_q8_0* vdst = reinterpret_cast<block_q8_0*>(v_cache) + slot * 8;
+            quantize_256_to_q8_0(v_src, vdst, lane);
+        } else if constexpr (KV_T == KvCacheType::TQ4) {
+            block_tq4_v* vdst = reinterpret_cast<block_tq4_v*>(v_cache) + slot;
+            quantize_256_to_tq4_v(v_src, vdst, lane);
+        } else {
+            block_tq3_v* vdst = reinterpret_cast<block_tq3_v*>(v_cache) + slot;
+            quantize_256_to_tq3_v(v_src, vdst, lane);
+        }
     }
 }
 
@@ -3718,11 +4054,25 @@ void hip_qsa_qkv_prep(
     const float* qcur_full, const float* k_in, const float* v_in,
     const float* q_norm_w, const float* k_norm_w,
     float* q_out, float* gate_out,
-    block_q8_0* k_cache, block_q8_0* v_cache,
+    void* k_cache, void* v_cache, KvCacheType kv_type,
     int pos_start, const DynamicStepParams* d_dyn, int B, float eps, float rope_theta) {
-    k_qsa_qkv_prep<<<B * 20, 32, 0, stream>>>(
-        qcur_full, k_in, v_in, q_norm_w, k_norm_w,
-        q_out, gate_out, k_cache, v_cache, pos_start, d_dyn, B, eps, rope_theta);
+    switch (kv_type) {
+        case KvCacheType::Q8_0:
+            k_qsa_qkv_prep<KvCacheType::Q8_0><<<B * 20, 32, 0, stream>>>(
+                qcur_full, k_in, v_in, q_norm_w, k_norm_w,
+                q_out, gate_out, k_cache, v_cache, pos_start, d_dyn, B, eps, rope_theta);
+            break;
+        case KvCacheType::TQ4:
+            k_qsa_qkv_prep<KvCacheType::TQ4><<<B * 20, 32, 0, stream>>>(
+                qcur_full, k_in, v_in, q_norm_w, k_norm_w,
+                q_out, gate_out, k_cache, v_cache, pos_start, d_dyn, B, eps, rope_theta);
+            break;
+        case KvCacheType::TQ3:
+            k_qsa_qkv_prep<KvCacheType::TQ3><<<B * 20, 32, 0, stream>>>(
+                qcur_full, k_in, v_in, q_norm_w, k_norm_w,
+                q_out, gate_out, k_cache, v_cache, pos_start, d_dyn, B, eps, rope_theta);
+            break;
+    }
 }
 
 __global__ void k_qsa_idx_store_and_q(
@@ -4019,11 +4369,12 @@ void hip_qsa_indexer_topk(
     k_qsa_topk512<<<B, 256, 0, stream>>>(scores_scratch, topk_pools_out, pos_start, d_dyn, max_pools_vis);
 }
 
-// Flash-Decoding GQA over Q8_0 KV cache (16 Q heads, 2 KV heads, dim 256)
+// Flash-Decoding GQA over Q8_0 / TQ4 / TQ3 KV cache (16 Q heads, 2 KV heads, dim 256)
+template <KvCacheType KV_T>
 __global__ void k_qsa_flash_stage1(
     const float* __restrict__ q,          // [B, 16, 256]
-    const block_q8_0* __restrict__ k_cache, // [max_ctx, 2, 8]
-    const block_q8_0* __restrict__ v_cache, // [max_ctx, 2, 8]
+    const void* __restrict__ k_cache,     // [max_ctx, 2, ...]
+    const void* __restrict__ v_cache,     // [max_ctx, 2, ...]
     const int32_t* __restrict__ topk_pools, // [B, 512] (used when pos >= 2048)
     float* __restrict__ partials,         // [B, 16, n_splits, 258] (256 o + m + l)
     int pos_start_val, const DynamicStepParams* d_dyn, int n_splits, float kq_scale) {
@@ -4042,10 +4393,34 @@ __global__ void k_qsa_flash_stage1(
 
     const float* qh = q + ((size_t)b * 16 + h) * 256;
     float qr[8], acc[8];
+    float qq[8];
     #pragma unroll
     for (int blk = 0; blk < 8; ++blk) {
-        qr[blk] = qh[blk * 32 + lane] * kq_scale;
+        qr[blk]  = qh[blk * 32 + lane];
         acc[blk] = 0.0f;
+    }
+
+    if constexpr (KV_T == KvCacheType::Q8_0) {
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) qr[blk] *= kq_scale;
+    } else {
+        // Rotate Q once: qr = R(q) * (kq_scale / 16), qq = R_qjl(R(q)) * (kq_scale * TQ_QJL_SCALE)
+        d_tq_rot_R(qr, lane);
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) qq[blk] = qr[blk];
+        d_tq_rot_QJL(qq, lane);
+        float sc_mse = kq_scale * 0.0625f;
+        float sc_qjl = kq_scale * TQ_QJL_SCALE;
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            qr[blk] *= sc_mse;
+            qq[blk] *= sc_qjl;
+        }
+    }
+
+    float c4_lut = 0.0f;
+    if constexpr (KV_T == KvCacheType::TQ4) {
+        c4_lut = d_tq_b4_lut_val(lane);
     }
 
     float m_max = -1e30f;
@@ -4066,12 +4441,47 @@ __global__ void k_qsa_flash_stage1(
             kv_pos = tail_base + (ki - 2048);
         }
 
-        const block_q8_0* kb = k_cache + ((size_t)kv_pos * 2 + kv_h) * 8;
+        size_t slot = (size_t)kv_pos * 2 + kv_h;
         float dot = 0.0f;
-        #pragma unroll
-        for (int blk = 0; blk < 8; ++blk) {
-            float d = d_fp16_to_fp32(kb[blk].d);
-            dot = fmaf(qr[blk], d * (float)kb[blk].qs[lane], dot);
+
+        if constexpr (KV_T == KvCacheType::Q8_0) {
+            const block_q8_0* kb = reinterpret_cast<const block_q8_0*>(k_cache) + slot * 8;
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                float d = d_fp16_to_fp32(kb[blk].d);
+                dot = fmaf(qr[blk], d * (float)kb[blk].qs[lane], dot);
+            }
+        } else if constexpr (KV_T == KvCacheType::TQ4) {
+            const block_tq4_k* kb = reinterpret_cast<const block_tq4_k*>(k_cache) + slot;
+            float gamma_k = d_fp16_to_fp32(kb->gamma);
+            float rho_k   = d_fp16_to_fp32(kb->rho);
+            uint32_t w    = kb->packed[lane];
+            float dot_mse = 0.0f;
+            float dot_qjl = 0.0f;
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                float c = d_tq_dequant_b3((w >> (blk * 3)) & 7u);
+                dot_mse = fmaf(qr[blk], c, dot_mse);
+                float qv = ((w >> (24 + blk)) & 1u) ? qq[blk] : -qq[blk];
+                dot_qjl += qv;
+            }
+            dot = fmaf(gamma_k, dot_mse, rho_k * dot_qjl);
+        } else {
+            const block_tq3_k* kb = reinterpret_cast<const block_tq3_k*>(k_cache) + slot;
+            float gamma_k = d_fp16_to_fp32(kb->gamma);
+            float rho_k   = d_fp16_to_fp32(kb->rho);
+            uint32_t mw   = kb->mse[lane];
+            uint32_t qb   = kb->qjl[lane];
+            float dot_mse = 0.0f;
+            float dot_qjl = 0.0f;
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                float c = d_tq_dequant_b2((mw >> (blk * 2)) & 3u);
+                dot_mse = fmaf(qr[blk], c, dot_mse);
+                float qv = ((qb >> blk) & 1u) ? qq[blk] : -qq[blk];
+                dot_qjl += qv;
+            }
+            dot = fmaf(gamma_k, dot_mse, rho_k * dot_qjl);
         }
         dot = warp_sum(dot);
 
@@ -4081,11 +4491,35 @@ __global__ void k_qsa_flash_stage1(
         l_sum = l_sum * alpha + p_w;
         m_max = m_new;
 
-        const block_q8_0* vb = v_cache + ((size_t)kv_pos * 2 + kv_h) * 8;
-        #pragma unroll
-        for (int blk = 0; blk < 8; ++blk) {
-            float d = d_fp16_to_fp32(vb[blk].d);
-            acc[blk] = fmaf(acc[blk], alpha, p_w * d * (float)vb[blk].qs[lane]);
+        if constexpr (KV_T == KvCacheType::Q8_0) {
+            const block_q8_0* vb = reinterpret_cast<const block_q8_0*>(v_cache) + slot * 8;
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                float d = d_fp16_to_fp32(vb[blk].d);
+                acc[blk] = fmaf(acc[blk], alpha, p_w * d * (float)vb[blk].qs[lane]);
+            }
+        } else if constexpr (KV_T == KvCacheType::TQ4) {
+            const block_tq4_v* vb = reinterpret_cast<const block_tq4_v*>(v_cache) + slot;
+            float pw_g = p_w * d_fp16_to_fp32(vb->gamma);
+            uint32_t w = vb->packed[lane];
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                uint32_t idx = (w >> (blk * 4)) & 15u;
+                float mag = __shfl(c4_lut, (int)(idx & 7u), 32);
+                float val = (idx & 8u) ? mag : -mag;
+                acc[blk] = fmaf(acc[blk], alpha, pw_g * val);
+            }
+        } else {
+            const block_tq3_v* vb = reinterpret_cast<const block_tq3_v*>(v_cache) + slot;
+            float pw_g  = p_w * d_fp16_to_fp32(vb->gamma);
+            uint32_t lw = vb->lo[lane];
+            uint32_t hb = vb->hi[lane];
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                float mag = d_tq_dequant_b3_mag((lw >> (blk * 2)) & 3u);
+                float val = ((hb >> blk) & 1u) ? mag : -mag;
+                acc[blk] = fmaf(acc[blk], alpha, pw_g * val);
+            }
         }
     }
 
@@ -4098,7 +4532,9 @@ __global__ void k_qsa_flash_stage1(
     }
 }
 
-// Split-K stage 2: combine splits + multiply by sigmoid(gate) -> out[B, 4096] (+ optional fused Q8_1!)
+// Split-K stage 2: combine splits (+ optional single inverse WHT R^T for TurboQuant)
+// + multiply by sigmoid(gate) -> out[B, 4096] (+ optional fused Q8_1!)
+template <bool INV_WHT>
 __global__ void k_qsa_flash_stage2(
     const float* __restrict__ partials, // [B, 16, n_splits, 258]
     const float* __restrict__ gate,     // [B, 16, 256]
@@ -4131,7 +4567,12 @@ __global__ void k_qsa_flash_stage2(
         }
     }
 
-    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    if constexpr (INV_WHT) {
+        // Transform accumulated V sum back from rotated WHT space ONCE!
+        d_tq_rot_R_inv(acc, lane);
+    }
+
+    float inv_l = (l_tot > 0.0f) ? ((INV_WHT ? 0.0625f : 1.0f) / l_tot) : 0.0f;
     const float* gh = gate + ((size_t)b * 16 + h) * 256;
     float* oh       = out ? (out + ((size_t)b * 16 + h) * 256) : nullptr;
     block_q8_1* dq  = out_q8 ? (out_q8 + ((size_t)b * 16 + h) * 8) : nullptr;
@@ -4160,7 +4601,7 @@ __global__ void k_qsa_flash_stage2(
 void hip_qsa_flash_attn(
     hipStream_t stream,
     const float* q, const float* gate,
-    const block_q8_0* k_cache, const block_q8_0* v_cache,
+    const void* k_cache, const void* v_cache, KvCacheType kv_type,
     const int32_t* topk_pools, float* out, float* partial_scratch,
     int pos_start, const DynamicStepParams* d_dyn, int B, float kq_scale, bool quant_q8_out) {
     int n_splits = 1;
@@ -4172,12 +4613,28 @@ void hip_qsa_flash_attn(
                             : std::min(4,  std::max(1, (max_len + 255) / 256));
     }
     dim3 g1(16, n_splits, B);
-    k_qsa_flash_stage1<<<g1, 32, 0, stream>>>(
-        q, k_cache, v_cache, topk_pools, partial_scratch, pos_start, d_dyn, n_splits, kq_scale);
     dim3 g2(16, B);
     block_q8_1* xq = quant_q8_out ? ensure_q8_1_buf((size_t)B * 128) : nullptr;
-    k_qsa_flash_stage2<<<g2, 32, 0, stream>>>(
-        partial_scratch, gate, quant_q8_out ? nullptr : out, xq, n_splits);
+    switch (kv_type) {
+        case KvCacheType::Q8_0:
+            k_qsa_flash_stage1<KvCacheType::Q8_0><<<g1, 32, 0, stream>>>(
+                q, k_cache, v_cache, topk_pools, partial_scratch, pos_start, d_dyn, n_splits, kq_scale);
+            k_qsa_flash_stage2<false><<<g2, 32, 0, stream>>>(
+                partial_scratch, gate, quant_q8_out ? nullptr : out, xq, n_splits);
+            break;
+        case KvCacheType::TQ4:
+            k_qsa_flash_stage1<KvCacheType::TQ4><<<g1, 32, 0, stream>>>(
+                q, k_cache, v_cache, topk_pools, partial_scratch, pos_start, d_dyn, n_splits, kq_scale);
+            k_qsa_flash_stage2<true><<<g2, 32, 0, stream>>>(
+                partial_scratch, gate, quant_q8_out ? nullptr : out, xq, n_splits);
+            break;
+        case KvCacheType::TQ3:
+            k_qsa_flash_stage1<KvCacheType::TQ3><<<g1, 32, 0, stream>>>(
+                q, k_cache, v_cache, topk_pools, partial_scratch, pos_start, d_dyn, n_splits, kq_scale);
+            k_qsa_flash_stage2<true><<<g2, 32, 0, stream>>>(
+                partial_scratch, gate, quant_q8_out ? nullptr : out, xq, n_splits);
+            break;
+    }
 }
 
 // ============================================================================

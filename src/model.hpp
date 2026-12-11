@@ -145,8 +145,8 @@ struct LayerState {
     float* ple_conv_hist_snap = nullptr; // [4, 9, 8192]
 
     // Full Attention KV + Indexer cache (if !is_recr)
-    block_q8_0* k_cache = nullptr;    // [max_ctx, 2, 8]
-    block_q8_0* v_cache = nullptr;    // [max_ctx, 2, 8]
+    void*       k_cache = nullptr;    // [max_ctx, 2, ...] (Q8_0 / TQ4 / TQ3)
+    void*       v_cache = nullptr;    // [max_ctx, 2, ...] (Q8_0 / TQ4 / TQ3)
     float*      idx_k_raw = nullptr;  // [1024, 128] ring buffer
     float*      idx_k_pool = nullptr; // [max_ctx/4, 128]
 };
@@ -163,6 +163,7 @@ struct EngineOptions {
     int   draft_max = 3;
     float spec_min_p = 0.5f;      // Strata-style MTP confidence threshold (0 = always draft full draft_max)
     bool  enable_prompt_lookup = true; // Strata-style zero-cost prompt-lookup drafting
+    KvCacheType kv_cache_type = KvCacheType::Q8_0; // KV cache format: q8_0, tq4, tq3
     std::string hot_experts_file; // Optional pre-calibrated expert frequency table
 };
 

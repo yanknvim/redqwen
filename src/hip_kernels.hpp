@@ -226,7 +226,7 @@ void hip_gdn_and_norm(
 // ============================================================================
 // QSA Full Attention + Indexer kernels (10 layers + blk.40 MTP)
 // ============================================================================
-// Split Qcur_full -> Q + gate, RMSNorm Q/K, IMRoPE (64 dims, theta=1e7), store K/V as Q8_0 in KV cache
+// Split Qcur_full -> Q + gate, RMSNorm Q/K, IMRoPE (64 dims, theta=1e7), store K/V in KV cache (Q8_0 / TQ4 / TQ3)
 void hip_qsa_qkv_prep(
     hipStream_t stream,
     const float* qcur_full,      // [B, 8192] (16 heads * 2 * 256 interleaved [Q|gate])
@@ -236,8 +236,9 @@ void hip_qsa_qkv_prep(
     const float* k_norm_w,       // [256] F32
     float* q_out,                // [B, 16, 256]
     float* gate_out,             // [B, 16, 256]
-    block_q8_0* k_cache,         // [max_ctx, 2, 256/32] Q8_0
-    block_q8_0* v_cache,         // [max_ctx, 2, 256/32] Q8_0
+    void* k_cache,               // [max_ctx, 2, ...] (block_q8_0[8] / block_tq4_k / block_tq3_k)
+    void* v_cache,               // [max_ctx, 2, ...] (block_q8_0[8] / block_tq4_v / block_tq3_v)
+    KvCacheType kv_type,
     int pos_start,
     const DynamicStepParams* d_dyn,
     int B,
@@ -273,14 +274,15 @@ void hip_qsa_indexer_topk(
     int pool_bucket_max,         // >= max visible pools when using graph capture (0 = auto from pos_start)
     int B);
 
-// Flash-Decoding GQA over Q8_0 KV cache (dense when pos < 2048, sparse over top-512 pools + tail when pos >= 2048)
-// Fuses `* sigmoid(gate)` on the output!
+// Flash-Decoding GQA over Q8_0 / TQ4 / TQ3 KV cache (dense when pos < 2048, sparse over top-512 pools + tail when pos >= 2048)
+// Fuses `* sigmoid(gate)` on the output (and inverse WHT rotation for TurboQuant)!
 void hip_qsa_flash_attn(
     hipStream_t stream,
     const float* q,              // [B, 16, 256]
     const float* gate,           // [B, 16, 256]
-    const block_q8_0* k_cache,   // [max_ctx, 2, 8]
-    const block_q8_0* v_cache,   // [max_ctx, 2, 8]
+    const void* k_cache,         // [max_ctx, 2, ...]
+    const void* v_cache,         // [max_ctx, 2, ...]
+    KvCacheType kv_type,
     const int32_t* topk_pools,   // [B, 512] (used when pos >= 2048)
     float* out,                  // [B, 4096]
     float* partial_scratch,      // [B, 16, 32, 258]

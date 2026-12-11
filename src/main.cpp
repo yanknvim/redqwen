@@ -20,6 +20,7 @@ static void print_usage(const char* argv0) {
         "  --mtp <path|self>      Path to MTP blk.40 GGUF, or 'self' for in-file blk.40\n"
         "  --no-mtp               Disable MTP speculative decoding\n"
         "  --ctx <int>            Context length (default: 131072)\n"
+        "  --kv-cache <type>      KV cache quantization: q8_0, tq4, tq3 (default: q8_0)\n"
         "  --threads <int>        CPU AVX-512 MoE threads (default: 8)\n"
         "  --draft-max <int>      MTP draft tokens per step (default: 3)\n"
         "  --spec-min-p <float>   MTP confidence threshold for early stop (default: 0.5, 0=off)\n"
@@ -104,6 +105,13 @@ int main(int argc, char** argv) {
         else if (a == "--mtp")            { eopts.mtp_path = need_arg("--mtp"); mtp_explicit = true; }
         else if (a == "--no-mtp")         eopts.enable_mtp = false;
         else if (a == "--ctx")            eopts.max_ctx = std::atoi(need_arg("--ctx").c_str());
+        else if (a == "--kv-cache") {
+            std::string kv = need_arg("--kv-cache");
+            if (!rq::parse_kv_cache_type(kv.c_str(), eopts.kv_cache_type)) {
+                fprintf(stderr, "Invalid --kv-cache '%s' (expected: q8_0, tq4, tq3)\n", kv.c_str());
+                return 1;
+            }
+        }
         else if (a == "--threads")        eopts.cpu_threads = std::atoi(need_arg("--threads").c_str());
         else if (a == "--draft-max")      eopts.draft_max = std::atoi(need_arg("--draft-max").c_str());
         else if (a == "--spec-min-p")     eopts.spec_min_p = std::strtof(need_arg("--spec-min-p").c_str(), nullptr);

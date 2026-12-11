@@ -606,14 +606,15 @@ void RedQwenEngine::allocate_states_and_scratch() {
                 h_rb_entries.push_back({ls.conv_state, ls.conv_state_snap, (uint32_t)(conv_b / sizeof(float)), 0});
             }
         } else {
-            size_t kv_b   = (size_t)max_ctx_ * cfg_.n_head_kv * (cfg_.head_dim / 32) * sizeof(block_q8_0);
+            size_t k_b    = (size_t)max_ctx_ * cfg_.n_head_kv * kv_cache_k_vec_bytes(opts_.kv_cache_type);
+            size_t v_b    = (size_t)max_ctx_ * cfg_.n_head_kv * kv_cache_v_vec_bytes(opts_.kv_cache_type);
             size_t raw_b  = (size_t)1024 * cfg_.idx_head_dim * sizeof(float); // 1024-token ring buffer!
             size_t pool_b = (size_t)(max_ctx_ / 4 + 4) * cfg_.idx_head_dim * sizeof(float);
-            HIP_CHECK(hipMalloc(&ls.k_cache, kv_b));
-            HIP_CHECK(hipMalloc(&ls.v_cache, kv_b));
+            HIP_CHECK(hipMalloc(&ls.k_cache, k_b));
+            HIP_CHECK(hipMalloc(&ls.v_cache, v_b));
             HIP_CHECK(hipMalloc(&ls.idx_k_raw, raw_b));
             HIP_CHECK(hipMalloc(&ls.idx_k_pool, pool_b));
-            state_bytes += kv_b * 2 + raw_b + pool_b;
+            state_bytes += k_b + v_b + raw_b + pool_b;
         }
         if (il == cfg_.ple_layer) {
             size_t ple_b = (size_t)9 * 8192 * sizeof(float);
@@ -633,14 +634,15 @@ void RedQwenEngine::allocate_states_and_scratch() {
     }
 
     if (has_mtp_) {
-        size_t kv_b   = (size_t)max_ctx_ * cfg_.n_head_kv * (cfg_.head_dim / 32) * sizeof(block_q8_0);
+        size_t k_b    = (size_t)max_ctx_ * cfg_.n_head_kv * kv_cache_k_vec_bytes(opts_.kv_cache_type);
+        size_t v_b    = (size_t)max_ctx_ * cfg_.n_head_kv * kv_cache_v_vec_bytes(opts_.kv_cache_type);
         size_t raw_b  = (size_t)1024 * cfg_.idx_head_dim * sizeof(float);
         size_t pool_b = (size_t)(max_ctx_ / 4 + 4) * cfg_.idx_head_dim * sizeof(float);
-        HIP_CHECK(hipMalloc(&mtp_state_.k_cache, kv_b));
-        HIP_CHECK(hipMalloc(&mtp_state_.v_cache, kv_b));
+        HIP_CHECK(hipMalloc(&mtp_state_.k_cache, k_b));
+        HIP_CHECK(hipMalloc(&mtp_state_.v_cache, v_b));
         HIP_CHECK(hipMalloc(&mtp_state_.idx_k_raw, raw_b));
         HIP_CHECK(hipMalloc(&mtp_state_.idx_k_pool, pool_b));
-        state_bytes += kv_b * 2 + raw_b + pool_b;
+        state_bytes += k_b + v_b + raw_b + pool_b;
     }
 
     // Scratch buffers (lean, supports up to B=512 prefill chunks!)
@@ -736,8 +738,8 @@ void RedQwenEngine::allocate_states_and_scratch() {
     // Pre-allocate internal kernel scratch buffers (so HIP Graph capture never calls hipMalloc!)
     hip_prealloc_scratch();
 
-    fprintf(stderr, "[redqwen] Allocated KV+SSM+MTP states: %.2f MiB (ctx=%d)\n",
-            state_bytes / 1048576.0, max_ctx_);
+    fprintf(stderr, "[redqwen] Allocated KV+SSM+MTP states: %.2f MiB (ctx=%d, kv=%s)\n",
+            state_bytes / 1048576.0, max_ctx_, kv_cache_type_name(opts_.kv_cache_type));
 }
 
 void RedQwenEngine::load_and_place_moe_experts() {
@@ -1216,13 +1218,13 @@ void RedQwenEngine::run_layer_qsa(int il, const LayerWeights& lw, LayerState& ls
 
     hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
                      (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
-                     d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
+                     d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache, opts_.kv_cache_type,
                      pos_start, d_dyn, B, cfg_.rms_eps, cfg_.rope_theta);
 
     // 2. Flash-Decoding GQA + fused gate sigmoid (+ fused Q8_1 quant for decode!)
     float kq_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
     bool fuse_q8 = (B <= 8 && lw.attn_output.type != GGMLType::BF16 && lw.attn_output.type != GGMLType::F32);
-    hip_qsa_flash_attn(stream_, d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
+    hip_qsa_flash_attn(stream_, d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache, opts_.kv_cache_type,
                        d_idx_topk_, d_qsa_out_, d_qsa_partial_, pos_start, d_dyn, B, kq_scale, fuse_q8);
 
     // 3. Output projection
@@ -2019,7 +2021,7 @@ void RedQwenEngine::mtp_feed_accepted(const int32_t* next_tokens, const float* d
                              pos_start, nullptr, count, cfg_.rms_eps, cfg_.rope_theta);
         hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
                          (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
-                         d_qsa_q_, d_qsa_gate_, mtp_state_.k_cache, mtp_state_.v_cache,
+                         d_qsa_q_, d_qsa_gate_, mtp_state_.k_cache, mtp_state_.v_cache, opts_.kv_cache_type,
                          pos_start, nullptr, count, cfg_.rms_eps, cfg_.rope_theta);
         HIP_CHECK(hipStreamSynchronize(stream_));
         return;
@@ -2097,7 +2099,7 @@ void RedQwenEngine::mtp_feed_from_res_hc(const int32_t* next_tokens, int pos_sta
                                  pos_start, d_dyn_feed_, count, cfg_.rms_eps, cfg_.rope_theta);
             hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
                              (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
-                             d_qsa_q_, d_qsa_gate_, mtp_state_.k_cache, mtp_state_.v_cache,
+                             d_qsa_q_, d_qsa_gate_, mtp_state_.k_cache, mtp_state_.v_cache, opts_.kv_cache_type,
                              pos_start, d_dyn_feed_, count, cfg_.rms_eps, cfg_.rope_theta);
             HIP_CHECK(hipStreamEndCapture(stream_, &graph));
             HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -2373,13 +2375,13 @@ void RedQwenEngine::profile_single_token(int32_t tok, int B) {
 
             hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
                              (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
-                             d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
+                             d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache, opts_.kv_cache_type,
                              pos_start, nullptr, B, cfg_.rms_eps, cfg_.rope_theta);
             mark(PC_QSA_PREP);
 
             float kq_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
             bool fuse_q8 = (lw.attn_output.type != GGMLType::BF16 && lw.attn_output.type != GGMLType::F32);
-            hip_qsa_flash_attn(stream_, d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
+            hip_qsa_flash_attn(stream_, d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache, opts_.kv_cache_type,
                                d_idx_topk_, d_qsa_out_, d_qsa_partial_, pos_start, nullptr, B, kq_scale, fuse_q8);
             mark(PC_QSA_ATTN);
 

@@ -159,6 +159,81 @@ struct block_q5_K_rpk {
 static_assert(sizeof(block_q5_K_rpk) == 192, "block_q5_K_rpk size");
 #pragma pack(pop)
 
+// ============================================================================
+// TurboQuant KV Cache Formats (head_dim = 256, Wave32 coalesced: 32 lanes x 8)
+// ============================================================================
+enum class KvCacheType : uint8_t {
+    Q8_0 = 0, // Legacy 8.5-bit Q8_0 (272 B/vec)
+    TQ4  = 1, // TurboQuant 4-bit: K = 3-bit MSE + 1-bit QJL (132 B/vec), V = 4-bit MSE (132 B/vec)
+    TQ3  = 2, // TurboQuant 3-bit: K = 2-bit MSE + 1-bit QJL (100 B/vec), V = 3-bit MSE (100 B/vec)
+};
+
+// Naturally aligned structs (no pack(1) so HIP emits 32-bit/16-bit coalesced global loads)
+struct block_tq4_k {
+    uint16_t gamma;       // fp16 ||k||_2
+    uint16_t rho;         // fp16 ||r||_2 (residual norm after 3-bit MSE)
+    uint32_t packed[32];  // per lane: bits [0..23] = 8x 3-bit sign-mag MSE idx, bits [24..31] = 8x 1-bit QJL signs
+};
+static_assert(sizeof(block_tq4_k) == 132, "block_tq4_k size");
+
+struct block_tq4_v {
+    uint16_t gamma;       // fp16 ||v||_2
+    uint16_t pad;
+    uint32_t packed[32];  // per lane: 8x 4-bit sign-mag MSE idx
+};
+static_assert(sizeof(block_tq4_v) == 132, "block_tq4_v size");
+
+struct block_tq3_k {
+    uint16_t gamma;       // fp16 ||k||_2
+    uint16_t rho;         // fp16 ||r||_2 (residual norm after 2-bit MSE)
+    uint16_t mse[32];     // per lane: 8x 2-bit sign-mag MSE idx
+    uint8_t  qjl[32];     // per lane: 8x 1-bit QJL signs
+};
+static_assert(sizeof(block_tq3_k) == 100, "block_tq3_k size");
+
+struct block_tq3_v {
+    uint16_t gamma;       // fp16 ||v||_2
+    uint16_t pad;
+    uint16_t lo[32];      // per lane: 8x 2-bit magnitude idx (0..3)
+    uint8_t  hi[32];      // per lane: 8x 1-bit sign (1=+, 0=-)
+};
+static_assert(sizeof(block_tq3_v) == 100, "block_tq3_v size");
+
+static inline size_t kv_cache_k_vec_bytes(KvCacheType t) {
+    switch (t) {
+        case KvCacheType::Q8_0: return 8 * sizeof(block_q8_0); // 272 B
+        case KvCacheType::TQ4:  return sizeof(block_tq4_k);    // 132 B
+        case KvCacheType::TQ3:  return sizeof(block_tq3_k);    // 100 B
+    }
+    return 8 * sizeof(block_q8_0);
+}
+
+static inline size_t kv_cache_v_vec_bytes(KvCacheType t) {
+    switch (t) {
+        case KvCacheType::Q8_0: return 8 * sizeof(block_q8_0); // 272 B
+        case KvCacheType::TQ4:  return sizeof(block_tq4_v);    // 132 B
+        case KvCacheType::TQ3:  return sizeof(block_tq3_v);    // 100 B
+    }
+    return 8 * sizeof(block_q8_0);
+}
+
+static inline const char* kv_cache_type_name(KvCacheType t) {
+    switch (t) {
+        case KvCacheType::Q8_0: return "q8_0";
+        case KvCacheType::TQ4:  return "tq4";
+        case KvCacheType::TQ3:  return "tq3";
+    }
+    return "q8_0";
+}
+
+static inline bool parse_kv_cache_type(const char* s, KvCacheType& out) {
+    if (!s) return false;
+    if (std::strcmp(s, "q8_0") == 0 || std::strcmp(s, "q8") == 0) { out = KvCacheType::Q8_0; return true; }
+    if (std::strcmp(s, "tq4") == 0  || std::strcmp(s, "turboquant4") == 0) { out = KvCacheType::TQ4; return true; }
+    if (std::strcmp(s, "tq3") == 0  || std::strcmp(s, "turboquant3") == 0) { out = KvCacheType::TQ3; return true; }
+    return false;
+}
+
 static constexpr int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
