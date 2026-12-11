@@ -209,7 +209,8 @@ public:
     void mtp_feed_from_res_hc(const int32_t* next_tokens, int pos_start, int count);
 
     // Copy d_res_hc_[idx] (or last token if idx < 0) into device buffer d_dst [8192]
-    void copy_res_hc(float* d_dst, int idx = -1);
+    void copy_res_hc(float* d_dst, int idx = -1, bool sync = false);
+    float* d_mtp_res() const { return d_mtp_res_; }
 
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -289,6 +290,8 @@ private:
     DeviceTensor d_hc_head_norm_;
     DeviceTensor d_hc_head_down_;
     DeviceTensor d_hc_head_up_;
+    bool         hc_head_q6k_ = false;
+    bool         mtp_hc_head_q6k_ = false;
     DeviceTensor d_output_;
 
     std::vector<LayerWeights> layers_;     // 40 trunk layers
@@ -364,6 +367,7 @@ private:
 
     // Pinned host staging buffers for embd & PLE upload
     float* h_embd_stage_ = nullptr;
+    float* h_mtp_feed_embd_ = nullptr;
     float* h_ple_stage_ = nullptr;
     int32_t* h_argmax_stage_ = nullptr;
     float*   h_argmax_prob_stage_ = nullptr;
@@ -378,6 +382,10 @@ private:
     HybridMailbox*     d_mailbox_ = nullptr;
     DynamicStepParams* h_dyn_ = nullptr;
     DynamicStepParams* d_dyn_ = nullptr;
+    DynamicStepParams* h_dyn_feed_ = nullptr;
+    DynamicStepParams* d_dyn_feed_ = nullptr;
+    RollbackEntry*     d_rollback_table_ = nullptr;
+    int                n_rollback_entries_ = 0;
     uint32_t           mailbox_step_ = 0;
 
     // HIP Graph cache for B=1 decode and B=4 MTP verification
@@ -397,6 +405,11 @@ private:
         hipGraphExec_t exec = nullptr;
     };
     std::vector<CachedMtpGraph> mtp_graph_cache_;
+    struct CachedMtpFeedGraph {
+        int count = 0;
+        hipGraphExec_t exec = nullptr;
+    };
+    std::vector<CachedMtpFeedGraph> mtp_feed_graph_cache_;
     bool enable_hip_graphs_ = true;
 
     // Dedicated CPU hybrid MoE worker

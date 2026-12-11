@@ -454,16 +454,14 @@ GenerationResult Generator::generate(const GenerationRequest& req) {
             //    With Strata-style confidence early stopping (--spec-min-p)
             if (n_draft == 0) {
                 int32_t dt_tok = cur_tok;
-                HIP_CHECK(hipMemcpy(d_h_cur_, d_h_last_, 8192 * sizeof(float), hipMemcpyDeviceToDevice));
-                float *hi = d_h_cur_, *ho = d_h_next_;
-
                 PenaltySpec draft_pen_spec{};
                 const PenaltySpec* draft_pen = use_sampling ? build_single_penalty(full_hist, draft_pen_spec) : nullptr;
 
                 for (int k = 0; k < K; ++k) {
+                    const float* hi = (k == 0) ? d_h_last_ : engine_.d_mtp_res();
                     float dprob = 1.0f;
                     int32_t argm = engine_.mtp_draft_step(
-                        dt_tok, hi, ho, mtp_pos_ + k,
+                        dt_tok, hi, nullptr, mtp_pos_ + k,
                         nullptr,
                         (!use_sampling && min_p > 0.0f) ? &dprob : nullptr,
                         use_sampling ? h_topk_draft_.data() : nullptr,
@@ -482,7 +480,6 @@ GenerationResult Generator::generate(const GenerationRequest& req) {
                     }
                     vt[k + 1] = dt_tok;
                     ++n_draft;
-                    std::swap(hi, ho);
                 }
             }
             res.mtp_drafted += n_draft;
@@ -507,7 +504,7 @@ GenerationResult Generator::generate(const GenerationRequest& req) {
             }
             engine_.forward(vt.data(), B_ver, true, true, n_draft > 0,
                             nullptr,
-                            tnext.data(), d_h_trunk_,
+                            tnext.data(), nullptr,
                             use_sampling ? h_topk_batch_.data() : nullptr,
                             ver_pen);
 
@@ -568,10 +565,9 @@ GenerationResult Generator::generate(const GenerationRequest& req) {
                     engine_.mtp_feed_accepted(&vt[0], d_h_last_, mtp_pos_, 1, nullptr, nullptr);
                 }
                 if (committed_drafts > 0) {
-                    engine_.mtp_feed_accepted(vt.data() + 1, d_h_trunk_, mtp_pos_ + 1, committed_drafts, nullptr, nullptr);
+                    engine_.mtp_feed_from_res_hc(vt.data() + 1, mtp_pos_ + 1, committed_drafts);
                 }
-                HIP_CHECK(hipMemcpy(d_h_last_, d_h_trunk_ + (size_t)committed_drafts * 8192,
-                                    8192 * sizeof(float), hipMemcpyDeviceToDevice));
+                engine_.copy_res_hc(d_h_last_, committed_drafts, stopped_mid);
                 mtp_pos_ += committed_drafts + 1;
                 if (stopped_mid) break;
                 if (!force_close_thinking(false)) break;
@@ -586,10 +582,9 @@ GenerationResult Generator::generate(const GenerationRequest& req) {
                 engine_.mtp_feed_accepted(&vt[0], d_h_last_, mtp_pos_, 1, nullptr, nullptr);
             }
             if (na > 0) {
-                engine_.mtp_feed_accepted(vt.data() + 1, d_h_trunk_, mtp_pos_ + 1, na, nullptr, nullptr);
+                engine_.mtp_feed_from_res_hc(vt.data() + 1, mtp_pos_ + 1, na);
             }
-            HIP_CHECK(hipMemcpy(d_h_last_, d_h_trunk_ + (size_t)na * 8192,
-                                8192 * sizeof(float), hipMemcpyDeviceToDevice));
+            engine_.copy_res_hc(d_h_last_, na, false);
             mtp_pos_ += na + 1;
 
             // Emit bonus token (will be fed into trunk on next step if continuing)

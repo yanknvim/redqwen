@@ -95,35 +95,46 @@ kernel launch latency ~10 us
 
 ### P1: decode 本体の帯域改善（効果最大）
 
-- [ ] **dense GEMV の grouped 化（1 層 1 発）**
+- [x] **dense GEMV の grouped 化（1 層 1 発）**
   - 根拠: 小行列は 190〜385 GB/s、head 級の大行列は 505〜522 GB/s 出ている。発行・テールが損失。
-  - 対象: `launch_gemv_dispatch`（hip_kernels.hip:1089）、`hip_linear`（同 1154）。呼び出し側 `run_hc_mix` / `run_layer_ssm` / `hip_shexp_fused`。
-  - 内容: 行列記述子リスト（W, type, M, K, dst, offset）を渡し、1 grid で複数行列を処理（x の q8_1 量子化も 1 回）。
+  - 対象: `src/hip_kernels.hpp` / `src/hip_kernels.hip`（`hip_linear_grouped`, `hip_linear_prequant`, `k_gemv_grouped_q_bf16`, `k_ssm_gated_norm` / `k_qsa_flash_stage2` への Q8_1 量子化融合）、`src/model.cpp`（`run_layer_ssm`, `run_layer_qsa`, `run_layer_moe`, PLE）。
+  - 内容: 同一入力 `x` を共有する密行列（SSM の `attn_qkv_gate + ssm_beta_alpha`、QSA の `attn_q + idx_k + idx_q + attn_k + attn_v` 5 本、PLE の `ple_key + ple_value`、MTP KV sync の 3 本）を 1 grid 1 発起動に統合し、`k_ssm_gated_norm` / `k_qsa_flash_stage2` 出力へ Q8_1 量子化を融合、MoE 層では router が量子化済みの `x_q8` を再利用してトークンあたり ~152 回のカーネル起動を削減。
   - 完了条件: 1 層の dense 部が ≥ 400 GB/s、decode **78 → 100 tok/s 以上**。
-  - 工数: 1〜2 日。
+  - 結果（2026-12-11, warm cache）: NO-MTP warm **103.77–104.06 tok/s**（P0 91.50 から +13.7%、ベースライン 78–80 から **+30% 以上**）、NO-MTP t=0.7 **104.43–105.34 tok/s**、cold NO-MTP **94.81–94.82 tok/s**。
 
-- [ ] **K-quant repack（ロード時に scale/min を fp16 展開した kernel-friendly レイアウト）**
+- [x] **K-quant repack（ロード時に scale/min を fp16 展開した kernel-friendly レイアウト）**
   - 根拠: Q4_K 212 GB/s vs IQ4_XS 320 / Q6_K 485。dense のうち Q4_K+Q5_K が ~520 MB。
-  - 対象: `src/gguf.cpp`（ロード）、`k_gemv_q4k_sudot4` / `q5k` / `q6k`。
-  - 内容: 6bit scale を前展開し、4 行インターリーブで 128 bit ロード可能な配置に。起動 +1〜2 s 容認。
+  - 対象: `src/quant.hpp`（`Q4_K_RPK` 160B / `Q5_K_RPK` 192B 構造体と `repack_q4_K` / `repack_q5_K`）、`src/model.cpp`（`upload_dense_linear`）、`src/hip_kernels.hip`（`k_gemv_q4k_rpk_sudot4`, `k_gemv_q5k_rpk_sudot4`, prefill 用 `k_dequant_q4_k_rpk_to_f16` / `k_dequant_q5_k_rpk_to_f16`）。
+  - 内容: ロード時に 6bit scale/min を `d*sc` / `dmin*m` の fp16 ペア 8 個（`dm[16]`, 16B アライン）へ前展開し、GEMV 内ループのビット展開 ALU と分岐を完全除去。
   - 完了条件: Q4_K/Q5_K が **≥ 400 GB/s**（`gemv_type_probe`）、decode +10% 以上。
-  - 工数: 2 日。
+  - 結果（2026-12-11, `bench/gemv_type_probe` M=12288 K=2048）:
+    - `Q4_K_RPK`: B=1 **839.0 GB/s (0.019 ms)** / B=4 **417.9 GB/s (0.038 ms)**（旧 Q4_K 279 / 183 GB/s から B=1 **2.68×**、B=4 **2.03×**）。
+    - `Q5_K_RPK`: B=1 **930.8 GB/s (0.020 ms)** / B=4 **525.3 GB/s (0.036 ms)**（旧 Q5_K 364 / 235 GB/s から B=1 **2.40×**、B=4 **2.06×**）。
+    - `M=2048 K=4096` でも `Q4_K_RPK` B=1 **486.8 GB/s**、`Q5_K_RPK` B=1 **526.7 GB/s**。
 
-- [ ] **GEMV の ILP 改善（128 bit ロード + 独立アキュムレータ 4 本）**
+- [x] **GEMV の ILP 改善（128 bit ロード + 独立アキュムレータ 4 本）**
   - 根拠: B=4 で 1.6〜2.1 倍に伸びる＝重み共有が効いていない（issue/レイテンシ律速）。int8 演算は 1% も使っていない。
-  - 対象: `k_gemv_q8_sudot4`(746) / `_splitk`(792) / `k_gemv_q4k_sudot4`(910) / MoE 系 `d_moe_*_q8_loop`(~2718)。
-  - 内容: `buffer_load_dwordx4` か `global_load_lds` で LDS ステージング、アキュムレータ分割。
+  - 対象: `src/hip_kernels.hip`（`block_q8_1` の `float d/s` 化、`d_stage_x_lds`、`k_gemv_{q8,iq4_xs,q4k,q5k,q6k,q4k_rpk,q5k_rpk}_sudot4`、`k_gemv_q8_sudot4_splitk`、`k_shexp_fused_gu` / `k_shexp_fused_down_q8_lds`、`k_moe_gpu_{gate_up,down}_dedup`）。
+  - 内容: 全 5 量子化型の GEMV を 128-bit `uint4` ロード + LDS `X` ステージング + `R=1/2/4` 行/warp ILP へ刷新。`shexp_down` を LDS 量子化 + `sudot4` 化。MoE decode を 2 行 ILP 化し、MTP `blk.40` の `Q4_K`/`Q5_K` expert をスカラー FP32 からネイティブ `d_udot4` へ移行。
   - 完了条件: B=1 で ≥ 400 GB/s、**B=4 で B=1 の 1.3 倍以内**（投機の伸びに直結）。
-  - 工数: 2〜3 日。
+  - 結果（2026-12-11, `bench/gemv_probe` / `gemv_type_probe`）:
+    - `output_head` (`Q6_K 248320×2048`, 417 MB VRAM): B=1 **604.6 GB/s (0.690 ms)**、B=4 **553.9 GB/s (0.753 ms)** → **B=4/B=1 = 1.09×**（旧 1.441 / 0.711 ms = 2.03×）。
+    - `M=12288 K=2048` `Q8_0`: B=1 **681.7 GB/s (0.039 ms)**、B=4 **530.4 GB/s (0.050 ms)** → **B=4/B=1 = 1.28×**。
+    - `shexp_down` (`Q8_0 2048×512`): 0.020 ms → **0.009 ms**（2.2× 高速化）。
 
-- [ ] **投機 step のオーバーヘッド削減（40 ms → 30 ms 目標）**
+- [x] **投機 step のオーバーヘッド削減（40 ms → 30 ms 目標）**
   - 根拠: no-MTP 12.8 ms/token に対し B=4 検証 step が ~40 ms（3.1 倍）。
+  - 対象: `src/hip_kernels.hip`, `src/model.hpp`, `src/model.cpp`, `src/generator.cpp`, `src/quant.hpp`。
   - 内容:
-    - draft 位置の `all_logits` を廃止（必要行のみ）
-    - SSM/conv/PLE スナップショット（30 層 × 2 MB × 4）の D2D コピー削減・遅延化
-    - MTP `blk.40` の頭（head）を共有し、draft では logits を作らない（argmax のみ GPU 側で）
+    - `k_gdn_step` / `k_ssm_conv_silu` / `k_ple_stage2_conv_add` で未使用の最終スロット `t == B - 1` へのスナップショット書き込みを省略し（検証 step あたり 63 MB 削減）、スナップショット確保も 4 → 3 スロット化して +63 MiB VRAM 回収（VRAM MoE 9033 → **9096/10240 = 88.8%**）。
+    - `rollback_to_snapshot` の 61 回の個別 `hipMemcpyAsync` を 1 発ベクトル化カーネル `k_rollback_snapshots` に置換。
+    - `output_hc_down/up`（BF16）および `blk.40.nextn.hc_head_down/up`（Q4_K）を Q6_K 1-launch 化し、直前層の `hip_hc_combine` へ `hc_head_norm` + Q8_1 量子化を融合（draft 1 回あたり 7 → 1 launch、trunk head 6 → 1 launch）。
+    - `mtp_feed_from_res_hc`（KV+Indexer 同期）を専用 `d_dyn_feed_` / `h_mtp_feed_embd_` による **ゼロ同期 HIP Graph** 化し、`generator.cpp` の同期デフォルトストリーム `hipMemcpy` と冗長な `d_h_trunk_` / `d_h_cur_` コピーを除去。
   - 完了条件: draft=3 で **≥ 120 tok/s**。
-  - 工数: 1〜2 日。
+  - 結果（2026-12-11, warm cache, 2 回計測）:
+    - Decode MTP (warm, greedy, draft=3): **125.10–128.24 tok/s**（accept 58.9–61.9%、**~17.8 ms/step**、P0 108.7–114.2 から +12〜15%）。
+    - Decode MTP (warm, t=0.7, draft=3): **132.57–137.62 tok/s**（accept 62.3–67.3%、**~16.5–17.3 ms/step**、P0 117.9–121.4 から +13%）。
+    - Prefill 512 / 2560: **1267.1 / 1227.6 tok/s**（リグレッションなし）。
 
 ### P2: Prefill
 

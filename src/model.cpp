@@ -30,6 +30,32 @@ static DeviceTensor upload_tensor(const GGUFTensor& t) {
     return dt;
 }
 
+static DeviceTensor upload_dense_linear(const GGUFTensor& t) {
+    if (t.type == GGMLType::Q4_K && (t.nbytes % sizeof(block_q4_K) == 0)) {
+        size_t nb = t.nbytes / sizeof(block_q4_K);
+        std::vector<block_q4_K_rpk> rbuf(nb);
+        repack_q4_K(reinterpret_cast<const block_q4_K*>(t.data), rbuf.data(), nb);
+        DeviceTensor dt;
+        dt.type   = GGMLType::Q4_K_RPK;
+        dt.nbytes = nb * sizeof(block_q4_K_rpk);
+        HIP_CHECK(hipMalloc(&dt.ptr, dt.nbytes));
+        HIP_CHECK(hipMemcpy(dt.ptr, rbuf.data(), dt.nbytes, hipMemcpyHostToDevice));
+        return dt;
+    }
+    if (t.type == GGMLType::Q5_K && (t.nbytes % sizeof(block_q5_K) == 0)) {
+        size_t nb = t.nbytes / sizeof(block_q5_K);
+        std::vector<block_q5_K_rpk> rbuf(nb);
+        repack_q5_K(reinterpret_cast<const block_q5_K*>(t.data), rbuf.data(), nb);
+        DeviceTensor dt;
+        dt.type   = GGMLType::Q5_K_RPK;
+        dt.nbytes = nb * sizeof(block_q5_K_rpk);
+        HIP_CHECK(hipMalloc(&dt.ptr, dt.nbytes));
+        HIP_CHECK(hipMemcpy(dt.ptr, rbuf.data(), dt.nbytes, hipMemcpyHostToDevice));
+        return dt;
+    }
+    return upload_tensor(t);
+}
+
 static DeviceTensor upload_tensor_as_q8_0(const GGUFTensor& t) {
     if (t.type == GGMLType::F32 && !t.dims.empty() && (t.dims[0] % QK8_0 == 0)) {
         size_t n_elems = t.nbytes / sizeof(float);
@@ -74,6 +100,48 @@ static DeviceTensor upload_hc_tensor_q6k(const GGUFTensor& t, bool interleave_hc
     return upload_tensor(t);
 }
 
+// Convert HC head down/up tensors (BF16, Q4_K, or Q8_0) to Q6_K for 1-launch k_hc_down_up_1launch_q6k!
+// For down [256 x 8192]: pads 4 zero inject rows -> [260 x 8192].
+// For up   [8192 x 256]: interleaves to [n_embd=2048, hc=4, 1 block_q6_K].
+static DeviceTensor upload_hc_head_q6k(const GGUFTensor& t, bool pad_inject_rows, bool interleave_hc, int n_embd, int hc) {
+    if (t.dims.size() >= 2 && (t.dims[0] % QK_K == 0) &&
+        (t.type == GGMLType::BF16 || t.type == GGMLType::Q4_K || t.type == GGMLType::Q8_0)) {
+        const size_t K = (size_t)t.dims[0];
+        const size_t M = (size_t)t.dims[1];
+        const size_t n_k_per_row = K / QK_K;
+        const size_t nb_k = M * n_k_per_row;
+        std::vector<block_q6_K> qbuf(nb_k);
+        if (t.type == GGMLType::BF16) {
+            quantize_bf16_to_q6_K(reinterpret_cast<const uint16_t*>(t.data), qbuf.data(), M * K);
+        } else if (t.type == GGMLType::Q4_K) {
+            quantize_q4_K_to_q6_K(reinterpret_cast<const block_q4_K*>(t.data), qbuf.data(), nb_k);
+        } else {
+            quantize_q8_0_to_q6_K(reinterpret_cast<const block_q8_0*>(t.data), qbuf.data(), M * K);
+        }
+        if (pad_inject_rows) {
+            size_t extra = (size_t)hc * n_k_per_row;
+            qbuf.resize(nb_k + extra);
+            std::memset(qbuf.data() + nb_k, 0, extra * sizeof(block_q6_K));
+        }
+        if (interleave_hc && (int)M == hc * n_embd && n_k_per_row == 1) {
+            std::vector<block_q6_K> ibuf(nb_k);
+            for (int d = 0; d < n_embd; ++d) {
+                for (int c = 0; c < hc; ++c) {
+                    ibuf[(size_t)d * hc + c] = qbuf[(size_t)c * n_embd + d];
+                }
+            }
+            qbuf.swap(ibuf);
+        }
+        DeviceTensor dt;
+        dt.type   = GGMLType::Q6_K;
+        dt.nbytes = qbuf.size() * sizeof(block_q6_K);
+        HIP_CHECK(hipMalloc(&dt.ptr, dt.nbytes));
+        HIP_CHECK(hipMemcpy(dt.ptr, qbuf.data(), dt.nbytes, hipMemcpyHostToDevice));
+        return dt;
+    }
+    return upload_tensor(t);
+}
+
 static void free_dt(DeviceTensor& dt) {
     if (dt.ptr) {
         (void)hipFree(dt.ptr);
@@ -90,6 +158,10 @@ void RedQwenEngine::destroy_graphs() {
         if (g.exec) (void)hipGraphExecDestroy(g.exec);
     }
     mtp_graph_cache_.clear();
+    for (auto& g : mtp_feed_graph_cache_) {
+        if (g.exec) (void)hipGraphExecDestroy(g.exec);
+    }
+    mtp_feed_graph_cache_.clear();
 }
 
 RedQwenEngine::~RedQwenEngine() {
@@ -163,10 +235,11 @@ void RedQwenEngine::shutdown() {
     hf(d_logits_); hf(d_argmax_); hf(d_argmax_prob_); hf(d_topk_); hf(d_penalty_entries_);
     penalty_cap_ = 0;
     hf(d_mtp_eh_); hf(d_mtp_res_); hf(d_mtp_h_in_);
-    hf(d_gemm_scratch_); hf(d_gpu_moe_list_);
+    hf(d_gemm_scratch_); hf(d_gpu_moe_list_); hf(d_rollback_table_); n_rollback_entries_ = 0;
     hf(d_pf_groups_); hf(d_pf_tids_); hf(d_pf_wts_); hf(d_pf_h_); hf(d_pf_cpu_out_);
 
     if (h_embd_stage_)        { (void)hipHostFree(h_embd_stage_);        h_embd_stage_ = nullptr; }
+    if (h_mtp_feed_embd_)     { (void)hipHostFree(h_mtp_feed_embd_);     h_mtp_feed_embd_ = nullptr; }
     if (h_ple_stage_)         { (void)hipHostFree(h_ple_stage_);         h_ple_stage_ = nullptr; }
     if (h_argmax_stage_)      { (void)hipHostFree(h_argmax_stage_);      h_argmax_stage_ = nullptr; }
     if (h_argmax_prob_stage_) { (void)hipHostFree(h_argmax_prob_stage_); h_argmax_prob_stage_ = nullptr; }
@@ -178,6 +251,7 @@ void RedQwenEngine::shutdown() {
     if (h_prefill_moe_out_) { (void)hipHostFree(h_prefill_moe_out_); h_prefill_moe_out_ = nullptr; }
     if (h_mailbox_)         { (void)hipHostFree(h_mailbox_);         h_mailbox_ = nullptr; d_mailbox_ = nullptr; }
     if (h_dyn_)             { (void)hipHostFree(h_dyn_);             h_dyn_ = nullptr;     d_dyn_ = nullptr; }
+    if (h_dyn_feed_)        { (void)hipHostFree(h_dyn_feed_);        h_dyn_feed_ = nullptr; d_dyn_feed_ = nullptr; }
     for (int i = 0; i < 3; ++i) hf(mtp_exp_vram_bufs_[i]);
 
     if (rocblas_) { rocblas_destroy_handle(rocblas_); rocblas_ = nullptr; }
@@ -333,11 +407,12 @@ void RedQwenEngine::load_dense_weights() {
         ple_embd_type_ = pe.type;
     }
 
-    // Global GPU head weights
+    // Global GPU head weights (convert HC head down/up to Q6_K padded+interleaved for 1-launch head!)
     d_hc_head_norm_ = upload_tensor(gguf_.require_tensor("output_hc_norm.weight"));
-    d_hc_head_down_ = upload_tensor(gguf_.require_tensor("output_hc_down.weight"));
-    d_hc_head_up_   = upload_tensor(gguf_.require_tensor("output_hc_up.weight"));
-    d_output_       = upload_tensor(gguf_.require_tensor("output.weight"));
+    d_hc_head_down_ = upload_hc_head_q6k(gguf_.require_tensor("output_hc_down.weight"), true, false, cfg_.n_embd, cfg_.hc);
+    d_hc_head_up_   = upload_hc_head_q6k(gguf_.require_tensor("output_hc_up.weight"), false, true, cfg_.n_embd, cfg_.hc);
+    hc_head_q6k_    = (d_hc_head_down_.type == GGMLType::Q6_K && d_hc_head_up_.type == GGMLType::Q6_K);
+    d_output_       = upload_dense_linear(gguf_.require_tensor("output.weight"));
 
     layers_.resize(cfg_.n_layers);
     size_t dense_bytes = d_hc_head_norm_.nbytes + d_hc_head_down_.nbytes + d_hc_head_up_.nbytes + d_output_.nbytes;
@@ -350,6 +425,11 @@ void RedQwenEngine::load_dense_weights() {
 
         auto up = [&](const std::string& suf) -> DeviceTensor {
             auto dt = upload_tensor(gguf_.require_tensor(p + suf));
+            dense_bytes += dt.nbytes;
+            return dt;
+        };
+        auto up_lin = [&](const std::string& suf) -> DeviceTensor {
+            auto dt = upload_dense_linear(gguf_.require_tensor(p + suf));
             dense_bytes += dt.nbytes;
             return dt;
         };
@@ -367,18 +447,18 @@ void RedQwenEngine::load_dense_weights() {
         lw.hc_up_interleaved   = (lw.hc_attn_up.type == GGMLType::Q6_K && lw.hc_ffn_up.type == GGMLType::Q6_K);
 
         if (lw.is_recr) {
-            lw.attn_qkv_gate  = up("attn_qkv_gate.weight");
+            lw.attn_qkv_gate  = up_lin("attn_qkv_gate.weight");
             lw.ssm_beta_alpha = up("ssm_beta_alpha.weight");
             lw.ssm_conv1d     = up("ssm_conv1d.weight");
             lw.ssm_dt_bias    = up("ssm_dt.bias");
             lw.ssm_a          = up("ssm_a");
             lw.ssm_norm       = up("ssm_norm.weight");
-            lw.ssm_out        = up("ssm_out.weight");
+            lw.ssm_out        = up_lin("ssm_out.weight");
         } else {
-            lw.attn_q      = up("attn_q.weight");
+            lw.attn_q      = up_lin("attn_q.weight");
             lw.attn_k      = up("attn_k.weight");
             lw.attn_v      = up("attn_v.weight");
-            lw.attn_output = up("attn_output.weight");
+            lw.attn_output = up_lin("attn_output.weight");
             lw.attn_q_norm = up("attn_q_norm.weight");
             lw.attn_k_norm = up("attn_k_norm.weight");
             lw.idx_q_proj  = up("indexer.q_proj.weight");
@@ -418,6 +498,11 @@ void RedQwenEngine::load_mtp_weights(const GGUFFile& src_gguf) {
         mtp_bytes += dt.nbytes;
         return dt;
     };
+    auto up_lin = [&](const std::string& suf) -> DeviceTensor {
+        auto dt = upload_dense_linear(src_gguf.require_tensor(p + suf));
+        mtp_bytes += dt.nbytes;
+        return dt;
+    };
 
     lw.hc_attn_norm        = up("hc_attn_norm.weight");
     lw.hc_attn_down_inject = upload_hc_tensor_q6k(src_gguf.require_tensor(p + "hc_attn_down_inject.weight"), false, cfg_.n_embd, cfg_.hc);
@@ -431,10 +516,10 @@ void RedQwenEngine::load_mtp_weights(const GGUFFile& src_gguf) {
     mtp_bytes             += lw.hc_ffn_up.nbytes;
     lw.hc_up_interleaved   = (lw.hc_attn_up.type == GGMLType::Q6_K && lw.hc_ffn_up.type == GGMLType::Q6_K);
 
-    lw.attn_q      = up("attn_q.weight");
+    lw.attn_q      = up_lin("attn_q.weight");
     lw.attn_k      = up("attn_k.weight");
     lw.attn_v      = up("attn_v.weight");
-    lw.attn_output = up("attn_output.weight");
+    lw.attn_output = up_lin("attn_output.weight");
     lw.attn_q_norm = up("attn_q_norm.weight");
     lw.attn_k_norm = up("attn_k_norm.weight");
     lw.idx_q_proj  = up("indexer.q_proj.weight");
@@ -449,12 +534,15 @@ void RedQwenEngine::load_mtp_weights(const GGUFFile& src_gguf) {
     lw.ffn_up_shexp       = up("ffn_up_shexp.weight");
     lw.ffn_down_shexp     = up("ffn_down_shexp.weight");
 
-    lw.nextn_eh_proj      = up("nextn.eh_proj.weight");
+    lw.nextn_eh_proj      = up_lin("nextn.eh_proj.weight");
     lw.nextn_enorm        = up("nextn.enorm.weight");
     lw.nextn_hnorm        = up("nextn.hnorm.weight");
     lw.nextn_hc_head_norm = up("nextn.hc_head_norm.weight");
-    lw.nextn_hc_head_down = up("nextn.hc_head_down.weight");
-    lw.nextn_hc_head_up   = up("nextn.hc_head_up.weight");
+    lw.nextn_hc_head_down = upload_hc_head_q6k(src_gguf.require_tensor(p + "nextn.hc_head_down.weight"), true, false, cfg_.n_embd, cfg_.hc);
+    mtp_bytes            += lw.nextn_hc_head_down.nbytes;
+    lw.nextn_hc_head_up   = upload_hc_head_q6k(src_gguf.require_tensor(p + "nextn.hc_head_up.weight"), false, true, cfg_.n_embd, cfg_.hc);
+    mtp_bytes            += lw.nextn_hc_head_up.nbytes;
+    mtp_hc_head_q6k_      = (lw.nextn_hc_head_down.type == GGMLType::Q6_K && lw.nextn_hc_head_up.type == GGMLType::Q6_K);
 
     // Upload all 256 MTP experts directly to VRAM!
     const auto& tg = src_gguf.require_tensor(p + "ffn_gate_exps.weight");
@@ -497,7 +585,10 @@ void RedQwenEngine::load_mtp_weights(const GGUFFile& src_gguf) {
 void RedQwenEngine::allocate_states_and_scratch() {
     states_.resize(cfg_.n_layers);
     size_t state_bytes = 0;
-    const int n_snap = has_mtp_ ? (opts_.draft_max + 1) : 0;
+    // Only need draft_max slots because snapshot[B-1] is never written or read (rollback only runs when na < n_draft)!
+    const int n_snap = has_mtp_ ? opts_.draft_max : 0;
+    std::vector<RollbackEntry> h_rb_entries;
+    h_rb_entries.reserve(64);
 
     for (int il = 0; il < cfg_.n_layers; ++il) {
         auto& ls = states_[il];
@@ -511,6 +602,8 @@ void RedQwenEngine::allocate_states_and_scratch() {
                 HIP_CHECK(hipMalloc(&ls.ssm_state_snap, ssm_b * n_snap));
                 HIP_CHECK(hipMalloc(&ls.conv_state_snap, conv_b * n_snap));
                 state_bytes += (ssm_b + conv_b) * n_snap;
+                h_rb_entries.push_back({ls.ssm_state, ls.ssm_state_snap, (uint32_t)(ssm_b / sizeof(float)), 0});
+                h_rb_entries.push_back({ls.conv_state, ls.conv_state_snap, (uint32_t)(conv_b / sizeof(float)), 0});
             }
         } else {
             size_t kv_b   = (size_t)max_ctx_ * cfg_.n_head_kv * (cfg_.head_dim / 32) * sizeof(block_q8_0);
@@ -529,8 +622,14 @@ void RedQwenEngine::allocate_states_and_scratch() {
             if (n_snap > 0) {
                 HIP_CHECK(hipMalloc(&ls.ple_conv_hist_snap, ple_b * n_snap));
                 state_bytes += ple_b * n_snap;
+                h_rb_entries.push_back({ls.ple_conv_hist, ls.ple_conv_hist_snap, (uint32_t)(ple_b / sizeof(float)), 0});
             }
         }
+    }
+    if (!h_rb_entries.empty()) {
+        n_rollback_entries_ = (int)h_rb_entries.size();
+        HIP_CHECK(hipMalloc(&d_rollback_table_, h_rb_entries.size() * sizeof(RollbackEntry)));
+        HIP_CHECK(hipMemcpy(d_rollback_table_, h_rb_entries.data(), h_rb_entries.size() * sizeof(RollbackEntry), hipMemcpyHostToDevice));
     }
 
     if (has_mtp_) {
@@ -608,6 +707,7 @@ void RedQwenEngine::allocate_states_and_scratch() {
 
     // Pinned host staging + coherent mailbox + expert hit stats
     HIP_CHECK(hipHostMalloc(&h_embd_stage_,      (size_t)max_batch_ * 2048 * sizeof(float), hipHostMallocMapped));
+    HIP_CHECK(hipHostMalloc(&h_mtp_feed_embd_,   (size_t)8 * 2048 * sizeof(float), hipHostMallocMapped));
     HIP_CHECK(hipHostMalloc(&h_ple_stage_,       (size_t)max_batch_ * 2048 * sizeof(float), hipHostMallocMapped));
     HIP_CHECK(hipHostMalloc(&h_argmax_stage_,      8 * sizeof(int32_t), hipHostMallocMapped));
     HIP_CHECK(hipHostMalloc(&h_argmax_prob_stage_, 8 * sizeof(float),   hipHostMallocMapped));
@@ -623,6 +723,10 @@ void RedQwenEngine::allocate_states_and_scratch() {
     HIP_CHECK(hipHostMalloc(&h_dyn_, sizeof(DynamicStepParams), hipHostMallocMapped | hipHostMallocCoherent));
     std::memset((void*)h_dyn_, 0, sizeof(DynamicStepParams));
     HIP_CHECK(hipHostGetDevicePointer((void**)&d_dyn_, h_dyn_, 0));
+
+    HIP_CHECK(hipHostMalloc(&h_dyn_feed_, sizeof(DynamicStepParams), hipHostMallocMapped | hipHostMallocCoherent));
+    std::memset((void*)h_dyn_feed_, 0, sizeof(DynamicStepParams));
+    HIP_CHECK(hipHostGetDevicePointer((void**)&d_dyn_feed_, h_dyn_feed_, 0));
 
     HIP_CHECK(hipHostMalloc(&h_exp_hits_, (size_t)cfg_.n_layers * cfg_.n_experts * sizeof(uint32_t),
                             hipHostMallocMapped | hipHostMallocCoherent));
@@ -1064,34 +1168,45 @@ void RedQwenEngine::run_hc_mix(const LayerWeights& lw, bool is_ffn, const float*
 void RedQwenEngine::run_layer_ssm(int il, const float* x_in, float* out, int B, bool save_snap) {
     const auto& lw = layers_[il];
     auto& ls = states_[il];
-    hip_linear(rocblas_, stream_, lw.attn_qkv_gate.ptr, lw.attn_qkv_gate.type, x_in, d_qkvz_,
-               12288, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_linear(rocblas_, stream_, lw.ssm_beta_alpha.ptr, lw.ssm_beta_alpha.type, x_in, d_ba_,
-               64, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    LinearGroupItem ssm_in[2] = {
+        { lw.attn_qkv_gate.ptr,  lw.attn_qkv_gate.type,  d_qkvz_, 12288 },
+        { lw.ssm_beta_alpha.ptr, lw.ssm_beta_alpha.type, d_ba_,   64    },
+    };
+    hip_linear_grouped(rocblas_, stream_, x_in, cfg_.n_embd, B, ssm_in, 2, d_gemm_scratch_, d_gemm_scratch_bytes_);
 
     hip_ssm_prep(stream_, d_qkvz_, d_ba_, (const float*)lw.ssm_conv1d.ptr,
                  (const float*)lw.ssm_dt_bias.ptr, (const float*)lw.ssm_a.ptr,
                  ls.conv_state, save_snap ? ls.conv_state_snap : nullptr,
                  d_ssm_q_, d_ssm_k_, d_ssm_v_, d_ssm_g_, d_ssm_beta_, B, cfg_.rms_eps);
 
+    bool fuse_q8 = (B <= 8 && lw.ssm_out.type != GGMLType::BF16 && lw.ssm_out.type != GGMLType::F32);
     hip_gdn_and_norm(stream_, d_ssm_q_, d_ssm_k_, d_ssm_v_, d_ssm_g_, d_ssm_beta_,
                      d_qkvz_, (const float*)lw.ssm_norm.ptr,
                      ls.ssm_state, save_snap ? ls.ssm_state_snap : nullptr,
-                     d_ssm_normed_, B, cfg_.rms_eps);
+                     d_ssm_normed_, B, cfg_.rms_eps, fuse_q8);
 
-    hip_linear(rocblas_, stream_, lw.ssm_out.ptr, lw.ssm_out.type, d_ssm_normed_, out,
-               cfg_.n_embd, 4096, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    if (fuse_q8) {
+        hip_linear_prequant(stream_, lw.ssm_out.ptr, lw.ssm_out.type, out, cfg_.n_embd, 4096, B);
+    } else {
+        hip_linear(rocblas_, stream_, lw.ssm_out.ptr, lw.ssm_out.type, d_ssm_normed_, out,
+                   cfg_.n_embd, 4096, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    }
 }
 
 void RedQwenEngine::run_layer_qsa(int il, const LayerWeights& lw, LayerState& ls,
                                   const float* x_in, float* out, int pos_start,
                                   const DynamicStepParams* d_dyn, int pool_bucket_max, int B) {
     (void)il;
-    // 1. Indexer K & Q
-    hip_linear(rocblas_, stream_, lw.idx_k_proj.ptr, lw.idx_k_proj.type, x_in, d_idx_k_,
-               cfg_.idx_head_dim, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_linear(rocblas_, stream_, lw.idx_q_proj.ptr, lw.idx_q_proj.type, x_in, d_idx_q_raw_,
-               cfg_.idx_n_head * cfg_.idx_head_dim, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    // 1. Grouped Q + K + V + Indexer K + Indexer Q (5 projections sharing x_in -> 1 launch!)
+    LinearGroupItem qsa_in[5] = {
+        { lw.attn_q.ptr,     lw.attn_q.type,     d_qsa_qfull_, cfg_.n_head * cfg_.head_dim * 2      },
+        { lw.idx_k_proj.ptr, lw.idx_k_proj.type, d_idx_k_,     cfg_.idx_head_dim                    },
+        { lw.idx_q_proj.ptr, lw.idx_q_proj.type, d_idx_q_raw_, cfg_.idx_n_head * cfg_.idx_head_dim  },
+        { lw.attn_k.ptr,     lw.attn_k.type,     d_qsa_k_,     cfg_.n_head_kv * cfg_.head_dim       },
+        { lw.attn_v.ptr,     lw.attn_v.type,     d_qsa_v_,     cfg_.n_head_kv * cfg_.head_dim       },
+    };
+    hip_linear_grouped(rocblas_, stream_, x_in, cfg_.n_embd, B, qsa_in, 5, d_gemm_scratch_, d_gemm_scratch_bytes_);
+
     hip_qsa_indexer_prep(stream_, d_idx_k_, d_idx_q_raw_,
                          (const float*)lw.idx_k_norm.ptr, (const float*)lw.idx_q_norm.ptr,
                          ls.idx_k_raw, ls.idx_k_pool, d_idx_q_,
@@ -1099,27 +1214,25 @@ void RedQwenEngine::run_layer_qsa(int il, const LayerWeights& lw, LayerState& ls
     hip_qsa_indexer_topk(stream_, d_idx_q_, ls.idx_k_pool, d_idx_scores_, d_idx_topk_,
                          pos_start, d_dyn, pool_bucket_max, B);
 
-    // 2. Q (with gate), K, V projections
-    hip_linear(rocblas_, stream_, lw.attn_q.ptr, lw.attn_q.type, x_in, d_qsa_qfull_,
-               cfg_.n_head * cfg_.head_dim * 2, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_linear(rocblas_, stream_, lw.attn_k.ptr, lw.attn_k.type, x_in, d_qsa_k_,
-               cfg_.n_head_kv * cfg_.head_dim, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_linear(rocblas_, stream_, lw.attn_v.ptr, lw.attn_v.type, x_in, d_qsa_v_,
-               cfg_.n_head_kv * cfg_.head_dim, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
-
     hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
                      (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
                      d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
                      pos_start, d_dyn, B, cfg_.rms_eps, cfg_.rope_theta);
 
-    // 3. Flash-Decoding GQA + fused gate sigmoid
+    // 2. Flash-Decoding GQA + fused gate sigmoid (+ fused Q8_1 quant for decode!)
     float kq_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
+    bool fuse_q8 = (B <= 8 && lw.attn_output.type != GGMLType::BF16 && lw.attn_output.type != GGMLType::F32);
     hip_qsa_flash_attn(stream_, d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
-                       d_idx_topk_, d_qsa_out_, d_qsa_partial_, pos_start, d_dyn, B, kq_scale);
+                       d_idx_topk_, d_qsa_out_, d_qsa_partial_, pos_start, d_dyn, B, kq_scale, fuse_q8);
 
-    // 4. Output projection
-    hip_linear(rocblas_, stream_, lw.attn_output.ptr, lw.attn_output.type, d_qsa_out_, out,
-               cfg_.n_embd, cfg_.n_head * cfg_.head_dim, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    // 3. Output projection
+    if (fuse_q8) {
+        hip_linear_prequant(stream_, lw.attn_output.ptr, lw.attn_output.type, out,
+                            cfg_.n_embd, cfg_.n_head * cfg_.head_dim, B);
+    } else {
+        hip_linear(rocblas_, stream_, lw.attn_output.ptr, lw.attn_output.type, d_qsa_out_, out,
+                   cfg_.n_embd, cfg_.n_head * cfg_.head_dim, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    }
 }
 
 void RedQwenEngine::run_layer_moe(int il, const LayerWeights& lw, const float* x_in,
@@ -1142,8 +1255,10 @@ void RedQwenEngine::run_layer_moe(int il, const LayerWeights& lw, const float* x
                                    use_mb ? opts_.cpu_ram_share : 0.0f, hits_ptr);
 
         // GPU executes VRAM experts + GPU-assigned Zero-Copy RAM experts IN PARALLEL with CPU!
+        // Reuse x_q8 already quantized by Q8_0 router GEMV (eliminates 40 k_quant_q8_1 launches/tok!)
+        bool x_q8_ready = (lw.ffn_gate_inp.type == GGMLType::Q8_0 && cfg_.n_experts >= 256);
         hip_moe_gpu_exec(stream_, x_in, lw.d_exps, d_gpu_moe_list_,
-                         d_moe_h_, d_moe_out_, B, cfg_.n_embd, cfg_.n_ff_exp);
+                         d_moe_h_, d_moe_out_, B, cfg_.n_embd, cfg_.n_ff_exp, x_q8_ready);
 
         // GPU also computes Shared Expert IN PARALLEL with CPU (fused 2-launch kernel!)
         hip_shexp_fused(stream_, x_in,
@@ -1358,10 +1473,11 @@ void RedQwenEngine::emit_trunk_and_head(int B, int pos_start, bool compute_logit
         auto& ls = states_[il];
 
         if (lw.has_ple) {
-            hip_linear(rocblas_, stream_, lw.ple_key.ptr, lw.ple_key.type, d_ple_embd_, d_ple_key_,
-                       cfg_.hc * cfg_.n_embd, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
-            hip_linear(rocblas_, stream_, lw.ple_value.ptr, lw.ple_value.type, d_ple_embd_, d_ple_val_,
-                       cfg_.n_embd, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            LinearGroupItem ple_in[2] = {
+                { lw.ple_key.ptr,   lw.ple_key.type,   d_ple_key_, cfg_.hc * cfg_.n_embd },
+                { lw.ple_value.ptr, lw.ple_value.type, d_ple_val_, cfg_.n_embd           },
+            };
+            hip_linear_grouped(rocblas_, stream_, d_ple_embd_, cfg_.n_embd, B, ple_in, 2, d_gemm_scratch_, d_gemm_scratch_bytes_);
             hip_ple_apply(stream_, d_res_hc_, d_ple_key_, d_ple_val_,
                           (const float*)lw.ple_norm_key.ptr,
                           (const float*)lw.ple_norm_query.ptr,
@@ -1384,8 +1500,10 @@ void RedQwenEngine::emit_trunk_and_head(int B, int pos_start, bool compute_logit
                        fuse_ffn_norm ? (const float*)lw.hc_ffn_norm.ptr : nullptr, fuse_ffn_norm ? d_xn_ : nullptr, cfg_.rms_eps);
 
         run_hc_mix(lw, true, d_res_hc_, d_mixed_, d_hc_inj_, B, fuse_ffn_norm);
+        const bool fuse_head_norm = (il + 1 == cfg_.n_layers && compute_logits && B <= 8 && (all_logits || B == 1) && hc_head_q6k_);
         const float* next_attn_norm = (B <= 8 && il + 1 < cfg_.n_layers && !layers_[il + 1].has_ple)
-                                    ? (const float*)layers_[il + 1].hc_attn_norm.ptr : nullptr;
+                                    ? (const float*)layers_[il + 1].hc_attn_norm.ptr
+                                    : (fuse_head_norm ? (const float*)d_hc_head_norm_.ptr : nullptr);
         run_layer_moe(il, lw, d_mixed_, d_res_hc_, d_hc_inj_, B, true, d_dyn, next_attn_norm);
     }
 
@@ -1395,16 +1513,21 @@ void RedQwenEngine::emit_trunk_and_head(int B, int pos_start, bool compute_logit
     const float* head_in = all_logits ? d_res_hc_ : (d_res_hc_ + (size_t)(B - 1) * 8192);
     int hc_dim = cfg_.hc * cfg_.n_embd;
 
-    hip_hc_norm(stream_, head_in, (const float*)d_hc_head_norm_.ptr, d_xn_, cfg_.n_embd, cfg_.hc, n_out, cfg_.rms_eps);
-    hip_linear(rocblas_, stream_, d_hc_head_down_.ptr, d_hc_head_down_.type, d_xn_, d_hc_lo_,
-               cfg_.hc_lr, hc_dim, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_scale_silu(stream_, d_hc_lo_, n_out * cfg_.hc_lr, 1.0f / (float)cfg_.hc);
-    if (n_out <= 8 && d_hc_head_up_.type == GGMLType::Q8_0) {
-        hip_hc_up_pre_gated(stream_, d_hc_head_up_.ptr, d_hc_lo_, d_xn_, d_mixed_, cfg_.n_embd, cfg_.hc, cfg_.hc_lr, n_out);
+    if (n_out <= 8 && hc_head_q6k_) {
+        bool head_pre_normed = (B <= 8 && (all_logits || B == 1));
+        hip_hc_mix_fast(stream_, head_in, (const float*)d_hc_head_norm_.ptr,
+                        d_hc_head_down_.ptr, d_hc_head_down_.type,
+                        d_hc_head_up_.ptr, d_hc_head_up_.type, true,
+                        d_xn_, d_hc_lo_, d_mixed_, d_hc_inj_,
+                        cfg_.n_embd, cfg_.hc, cfg_.hc_lr, n_out, cfg_.rms_eps, head_pre_normed);
     } else {
+        hip_hc_norm(stream_, head_in, (const float*)d_hc_head_norm_.ptr, d_xn_, cfg_.n_embd, cfg_.hc, n_out, cfg_.rms_eps);
+        hip_linear(rocblas_, stream_, d_hc_head_down_.ptr, d_hc_head_down_.type, d_xn_, d_hc_lo_,
+                   cfg_.hc_lr, hc_dim, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
+        hip_scale_silu(stream_, d_hc_lo_, n_out * cfg_.hc_lr, 1.0f / (float)cfg_.hc);
         hip_linear(rocblas_, stream_, d_hc_head_up_.ptr, d_hc_head_up_.type, d_hc_lo_, d_hc_gate_,
                    hc_dim, cfg_.hc_lr, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
-        hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, n_out);
+        hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, n_out, hc_head_q6k_);
     }
 
     hip_linear(rocblas_, stream_, d_output_.ptr, d_output_.type, d_mixed_, d_logits_,
@@ -1617,16 +1740,20 @@ void RedQwenEngine::forward(
     const float* head_in = all_logits ? d_res_hc_ : (d_res_hc_ + (size_t)(B - 1) * 8192);
     int hc_dim = cfg_.hc * cfg_.n_embd;
 
-    hip_hc_norm(stream_, head_in, (const float*)d_hc_head_norm_.ptr, d_xn_, cfg_.n_embd, cfg_.hc, n_out, cfg_.rms_eps);
-    hip_linear(rocblas_, stream_, d_hc_head_down_.ptr, d_hc_head_down_.type, d_xn_, d_hc_lo_,
-               cfg_.hc_lr, hc_dim, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_scale_silu(stream_, d_hc_lo_, n_out * cfg_.hc_lr, 1.0f / (float)cfg_.hc);
-    if (n_out <= 8 && d_hc_head_up_.type == GGMLType::Q8_0) {
-        hip_hc_up_pre_gated(stream_, d_hc_head_up_.ptr, d_hc_lo_, d_xn_, d_mixed_, cfg_.n_embd, cfg_.hc, cfg_.hc_lr, n_out);
+    if (n_out <= 8 && hc_head_q6k_) {
+        hip_hc_mix_fast(stream_, head_in, (const float*)d_hc_head_norm_.ptr,
+                        d_hc_head_down_.ptr, d_hc_head_down_.type,
+                        d_hc_head_up_.ptr, d_hc_head_up_.type, true,
+                        d_xn_, d_hc_lo_, d_mixed_, d_hc_inj_,
+                        cfg_.n_embd, cfg_.hc, cfg_.hc_lr, n_out, cfg_.rms_eps, false);
     } else {
+        hip_hc_norm(stream_, head_in, (const float*)d_hc_head_norm_.ptr, d_xn_, cfg_.n_embd, cfg_.hc, n_out, cfg_.rms_eps);
+        hip_linear(rocblas_, stream_, d_hc_head_down_.ptr, d_hc_head_down_.type, d_xn_, d_hc_lo_,
+                   cfg_.hc_lr, hc_dim, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
+        hip_scale_silu(stream_, d_hc_lo_, n_out * cfg_.hc_lr, 1.0f / (float)cfg_.hc);
         hip_linear(rocblas_, stream_, d_hc_head_up_.ptr, d_hc_head_up_.type, d_hc_lo_, d_hc_gate_,
                    hc_dim, cfg_.hc_lr, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
-        hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, n_out);
+        hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, n_out, hc_head_q6k_);
     }
 
     hip_linear(rocblas_, stream_, d_output_.ptr, d_output_.type, d_mixed_, d_logits_,
@@ -1658,17 +1785,21 @@ void RedQwenEngine::forward(
 }
 
 void RedQwenEngine::rollback_to_snapshot(int snap_idx, int new_pos) {
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        auto& ls = states_[il];
-        if (cfg_.is_recr[il]) {
-            size_t ssm_b  = (size_t)cfg_.ssm_dt_rank * cfg_.ssm_d_state * cfg_.ssm_d_state * sizeof(float);
-            size_t conv_b = (size_t)(cfg_.ssm_conv_k - 1) * 8192 * sizeof(float);
-            HIP_CHECK(hipMemcpyAsync(ls.ssm_state, ls.ssm_state_snap + (size_t)snap_idx * (ssm_b / 4), ssm_b, hipMemcpyDeviceToDevice, stream_));
-            HIP_CHECK(hipMemcpyAsync(ls.conv_state, ls.conv_state_snap + (size_t)snap_idx * (conv_b / 4), conv_b, hipMemcpyDeviceToDevice, stream_));
-        }
-        if (il == cfg_.ple_layer) {
-            size_t ple_b = (size_t)9 * 8192 * sizeof(float);
-            HIP_CHECK(hipMemcpyAsync(ls.ple_conv_hist, ls.ple_conv_hist_snap + (size_t)snap_idx * (ple_b / 4), ple_b, hipMemcpyDeviceToDevice, stream_));
+    if (d_rollback_table_ && n_rollback_entries_ > 0) {
+        hip_rollback_snapshots(stream_, d_rollback_table_, n_rollback_entries_, snap_idx);
+    } else {
+        for (int il = 0; il < cfg_.n_layers; ++il) {
+            auto& ls = states_[il];
+            if (cfg_.is_recr[il]) {
+                size_t ssm_b  = (size_t)cfg_.ssm_dt_rank * cfg_.ssm_d_state * cfg_.ssm_d_state * sizeof(float);
+                size_t conv_b = (size_t)(cfg_.ssm_conv_k - 1) * 8192 * sizeof(float);
+                HIP_CHECK(hipMemcpyAsync(ls.ssm_state, ls.ssm_state_snap + (size_t)snap_idx * (ssm_b / 4), ssm_b, hipMemcpyDeviceToDevice, stream_));
+                HIP_CHECK(hipMemcpyAsync(ls.conv_state, ls.conv_state_snap + (size_t)snap_idx * (conv_b / 4), conv_b, hipMemcpyDeviceToDevice, stream_));
+            }
+            if (il == cfg_.ple_layer) {
+                size_t ple_b = (size_t)9 * 8192 * sizeof(float);
+                HIP_CHECK(hipMemcpyAsync(ls.ple_conv_hist, ls.ple_conv_hist_snap + (size_t)snap_idx * (ple_b / 4), ple_b, hipMemcpyDeviceToDevice, stream_));
+            }
         }
     }
     pos_ = new_pos;
@@ -1716,14 +1847,23 @@ int32_t RedQwenEngine::mtp_draft_step(int32_t token_id, const float* d_h_in, flo
             hip_hc_combine(stream_, d_mtp_res_, d_block_out_, nullptr, d_hc_inj_, nullptr, 0, nullptr, 0, cfg_.n_embd, cfg_.hc, 1,
                            (const float*)lw.hc_ffn_norm.ptr, d_xn_, cfg_.rms_eps);
             run_hc_mix(lw, true, d_mtp_res_, d_mixed_, d_hc_inj_, 1, true);
-            run_layer_moe(40, lw, d_mixed_, d_mtp_res_, d_hc_inj_, 1, false, nullptr);
-            hip_hc_norm(stream_, d_mtp_res_, (const float*)lw.nextn_hc_head_norm.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
-            hip_linear(rocblas_, stream_, lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type, d_xn_, d_hc_lo_,
-                       cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-            hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
-            hip_linear(rocblas_, stream_, lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, d_hc_lo_, d_hc_gate_,
-                       hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-            hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+            run_layer_moe(40, lw, d_mixed_, d_mtp_res_, d_hc_inj_, 1, false, nullptr,
+                          mtp_hc_head_q6k_ ? (const float*)lw.nextn_hc_head_norm.ptr : nullptr);
+            if (mtp_hc_head_q6k_) {
+                hip_hc_mix_fast(stream_, d_mtp_res_, (const float*)lw.nextn_hc_head_norm.ptr,
+                                lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type,
+                                lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, true,
+                                d_xn_, d_hc_lo_, d_mixed_, d_hc_inj_,
+                                cfg_.n_embd, cfg_.hc, cfg_.hc_lr, 1, cfg_.rms_eps, true);
+            } else {
+                hip_hc_norm(stream_, d_mtp_res_, (const float*)lw.nextn_hc_head_norm.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
+                hip_linear(rocblas_, stream_, lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type, d_xn_, d_hc_lo_,
+                           cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+                hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
+                hip_linear(rocblas_, stream_, lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, d_hc_lo_, d_hc_gate_,
+                           hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+                hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+            }
             hip_linear(rocblas_, stream_, d_output_.ptr, d_output_.type, d_mixed_, d_logits_,
                        cfg_.n_vocab, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
             if (topk_in_graph) {
@@ -1792,13 +1932,21 @@ int32_t RedQwenEngine::mtp_draft_step(int32_t token_id, const float* d_h_in, flo
 
     // Final MTP HC head mixer + shared output.weight
     int hc_dim = cfg_.hc * cfg_.n_embd;
-    hip_hc_norm(stream_, d_mtp_res_, (const float*)lw.nextn_hc_head_norm.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
-    hip_linear(rocblas_, stream_, lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type, d_xn_, d_hc_lo_,
-               cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
-    hip_linear(rocblas_, stream_, lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, d_hc_lo_, d_hc_gate_,
-               hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+    if (mtp_hc_head_q6k_) {
+        hip_hc_mix_fast(stream_, d_mtp_res_, (const float*)lw.nextn_hc_head_norm.ptr,
+                        lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type,
+                        lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, true,
+                        d_xn_, d_hc_lo_, d_mixed_, d_hc_inj_,
+                        cfg_.n_embd, cfg_.hc, cfg_.hc_lr, 1, cfg_.rms_eps, false);
+    } else {
+        hip_hc_norm(stream_, d_mtp_res_, (const float*)lw.nextn_hc_head_norm.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
+        hip_linear(rocblas_, stream_, lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type, d_xn_, d_hc_lo_,
+                   cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+        hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
+        hip_linear(rocblas_, stream_, lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, d_hc_lo_, d_hc_gate_,
+                   hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+        hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+    }
 
     hip_linear(rocblas_, stream_, d_output_.ptr, d_output_.type, d_mixed_, d_logits_,
                cfg_.n_vocab, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
@@ -1855,18 +2003,17 @@ void RedQwenEngine::mtp_feed_accepted(const int32_t* next_tokens, const float* d
     run_hc_mix(lw, false, d_mtp_res_, d_mixed_, d_hc_inj_, count);
 
     if (d_h_last_out == nullptr && next_draft_tok_out == nullptr) {
-        // KV + Indexer cache sync ONLY: blk.40 has no SSM/PLE state, so Q-proj, Top-K, FlashAttn,
-        // attn_output, and the entire blk.40 MoE/Shared-Expert FFN are completely unused!
-        hip_linear(rocblas_, stream_, lw.idx_k_proj.ptr, lw.idx_k_proj.type, d_mixed_, d_idx_k_,
-                   cfg_.idx_head_dim, cfg_.n_embd, count, d_gemm_scratch_, d_gemm_scratch_bytes_);
+        // KV + Indexer cache sync ONLY: group idx_k + attn_k + attn_v into 1 launch!
+        LinearGroupItem kv_in[3] = {
+            { lw.idx_k_proj.ptr, lw.idx_k_proj.type, d_idx_k_, cfg_.idx_head_dim              },
+            { lw.attn_k.ptr,     lw.attn_k.type,     d_qsa_k_, cfg_.n_head_kv * cfg_.head_dim },
+            { lw.attn_v.ptr,     lw.attn_v.type,     d_qsa_v_, cfg_.n_head_kv * cfg_.head_dim },
+        };
+        hip_linear_grouped(rocblas_, stream_, d_mixed_, cfg_.n_embd, count, kv_in, 3, d_gemm_scratch_, d_gemm_scratch_bytes_);
         hip_qsa_indexer_prep(stream_, d_idx_k_, d_idx_q_raw_,
                              (const float*)lw.idx_k_norm.ptr, (const float*)lw.idx_q_norm.ptr,
                              mtp_state_.idx_k_raw, mtp_state_.idx_k_pool, d_idx_q_,
                              pos_start, nullptr, count, cfg_.rms_eps, cfg_.rope_theta);
-        hip_linear(rocblas_, stream_, lw.attn_k.ptr, lw.attn_k.type, d_mixed_, d_qsa_k_,
-                   cfg_.n_head_kv * cfg_.head_dim, cfg_.n_embd, count, d_gemm_scratch_, d_gemm_scratch_bytes_);
-        hip_linear(rocblas_, stream_, lw.attn_v.ptr, lw.attn_v.type, d_mixed_, d_qsa_v_,
-                   cfg_.n_head_kv * cfg_.head_dim, cfg_.n_embd, count, d_gemm_scratch_, d_gemm_scratch_bytes_);
         hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
                          (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
                          d_qsa_q_, d_qsa_gate_, mtp_state_.k_cache, mtp_state_.v_cache,
@@ -1888,13 +2035,21 @@ void RedQwenEngine::mtp_feed_accepted(const int32_t* next_tokens, const float* d
 
     if (next_draft_tok_out) {
         int hc_dim = cfg_.hc * cfg_.n_embd;
-        hip_hc_norm(stream_, last_res, (const float*)lw.nextn_hc_head_norm.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
-        hip_linear(rocblas_, stream_, lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type, d_xn_, d_hc_lo_,
-                   cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-        hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
-        hip_linear(rocblas_, stream_, lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, d_hc_lo_, d_hc_gate_,
-                   hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-        hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+        if (mtp_hc_head_q6k_) {
+            hip_hc_mix_fast(stream_, last_res, (const float*)lw.nextn_hc_head_norm.ptr,
+                            lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type,
+                            lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, true,
+                            d_xn_, d_hc_lo_, d_mixed_, d_hc_inj_,
+                            cfg_.n_embd, cfg_.hc, cfg_.hc_lr, 1, cfg_.rms_eps, false);
+        } else {
+            hip_hc_norm(stream_, last_res, (const float*)lw.nextn_hc_head_norm.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
+            hip_linear(rocblas_, stream_, lw.nextn_hc_head_down.ptr, lw.nextn_hc_head_down.type, d_xn_, d_hc_lo_,
+                       cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
+            hip_linear(rocblas_, stream_, lw.nextn_hc_head_up.ptr, lw.nextn_hc_head_up.type, d_hc_lo_, d_hc_gate_,
+                       hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+        }
 
         hip_linear(rocblas_, stream_, d_output_.ptr, d_output_.type, d_mixed_, d_logits_,
                    cfg_.n_vocab, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
@@ -1909,16 +2064,58 @@ void RedQwenEngine::mtp_feed_accepted(const int32_t* next_tokens, const float* d
 
 void RedQwenEngine::mtp_feed_from_res_hc(const int32_t* next_tokens, int pos_start, int count) {
     if (!has_mtp_ || count <= 0) return;
+    if (enable_hip_graphs_ && count >= 1 && count <= 8) {
+        // Fast 1-launch ZERO-SYNC HIP Graph path for MTP KV+Indexer sync!
+        compute_token_embd_host(next_tokens, count, h_mtp_feed_embd_);
+        hipGraphExec_t exec = nullptr;
+        for (const auto& g : mtp_feed_graph_cache_) {
+            if (g.count == count) { exec = g.exec; break; }
+        }
+        if (exec == nullptr) {
+            const auto& lw = mtp_layer_;
+            hipGraph_t graph = nullptr;
+            HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal));
+            HIP_CHECK(hipMemcpyAsync(d_embd_in_, h_mtp_feed_embd_, (size_t)count * cfg_.n_embd * 4, hipMemcpyHostToDevice, stream_));
+            hip_mtp_prep_eh(stream_, d_embd_in_, d_res_hc_,
+                            (const float*)lw.nextn_enorm.ptr, (const float*)lw.nextn_hnorm.ptr,
+                            d_mtp_eh_, cfg_.n_embd, cfg_.hc, count, cfg_.rms_eps);
+            hip_linear(rocblas_, stream_, lw.nextn_eh_proj.ptr, lw.nextn_eh_proj.type, d_mtp_eh_, d_mtp_res_,
+                       cfg_.n_embd, 2 * cfg_.n_embd, count * cfg_.hc, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            run_hc_mix(lw, false, d_mtp_res_, d_mixed_, d_hc_inj_, count);
+            LinearGroupItem kv_in[3] = {
+                { lw.idx_k_proj.ptr, lw.idx_k_proj.type, d_idx_k_, cfg_.idx_head_dim              },
+                { lw.attn_k.ptr,     lw.attn_k.type,     d_qsa_k_, cfg_.n_head_kv * cfg_.head_dim },
+                { lw.attn_v.ptr,     lw.attn_v.type,     d_qsa_v_, cfg_.n_head_kv * cfg_.head_dim },
+            };
+            hip_linear_grouped(rocblas_, stream_, d_mixed_, cfg_.n_embd, count, kv_in, 3, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            hip_qsa_indexer_prep(stream_, d_idx_k_, d_idx_q_raw_,
+                                 (const float*)lw.idx_k_norm.ptr, (const float*)lw.idx_q_norm.ptr,
+                                 mtp_state_.idx_k_raw, mtp_state_.idx_k_pool, d_idx_q_,
+                                 pos_start, d_dyn_feed_, count, cfg_.rms_eps, cfg_.rope_theta);
+            hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
+                             (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
+                             d_qsa_q_, d_qsa_gate_, mtp_state_.k_cache, mtp_state_.v_cache,
+                             pos_start, d_dyn_feed_, count, cfg_.rms_eps, cfg_.rope_theta);
+            HIP_CHECK(hipStreamEndCapture(stream_, &graph));
+            HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            HIP_CHECK(hipGraphDestroy(graph));
+            mtp_feed_graph_cache_.push_back({count, exec});
+        }
+        h_dyn_feed_->pos_start = pos_start;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        HIP_CHECK(hipGraphLaunch(exec, stream_));
+        return;
+    }
     mtp_feed_accepted(next_tokens, d_res_hc_, pos_start, count, nullptr, nullptr);
 }
 
-void RedQwenEngine::copy_res_hc(float* d_dst, int idx) {
+void RedQwenEngine::copy_res_hc(float* d_dst, int idx, bool sync) {
     if (!d_dst || last_forward_B_ <= 0) return;
     int i = (idx < 0) ? (last_forward_B_ - 1) : idx;
     if (i < 0) i = 0;
     if (i >= last_forward_B_) i = last_forward_B_ - 1;
     HIP_CHECK(hipMemcpyAsync(d_dst, d_res_hc_ + (size_t)i * 8192, 8192 * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-    HIP_CHECK(hipStreamSynchronize(stream_));
+    if (sync) HIP_CHECK(hipStreamSynchronize(stream_));
 }
 
 void RedQwenEngine::reset_expert_stats() {

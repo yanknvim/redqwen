@@ -18,7 +18,8 @@ int main() {
     struct Q { const char* n; rq::GGMLType t; };
     std::vector<Q> qs = {
         {"Q8_0", rq::GGMLType::Q8_0}, {"Q4_K", rq::GGMLType::Q4_K},
-        {"Q5_K", rq::GGMLType::Q5_K}, {"Q6_K", rq::GGMLType::Q6_K},
+        {"Q4_K_R", rq::GGMLType::Q4_K_RPK}, {"Q5_K", rq::GGMLType::Q5_K},
+        {"Q5_K_R", rq::GGMLType::Q5_K_RPK}, {"Q6_K", rq::GGMLType::Q6_K},
         {"IQ4_XS", rq::GGMLType::IQ4_XS},
     };
     struct S { int M, K; };

@@ -89,6 +89,36 @@ void hip_linear(
     void* scratch_fp16,     // reusable device scratch >= max(M*K, B*K)*2 bytes for prefill
     size_t scratch_bytes);
 
+struct LinearGroupItem {
+    const void* W;
+    GGMLType    w_type;
+    float*      y;
+    int         M;
+};
+
+// Grouped dense GEMV sharing input x[B, K]: single Q8_1 quant + single grid launch (B <= 8),
+// automatically falls back to per-matrix hip_linear for prefill (B > 8).
+void hip_linear_grouped(
+    rocblas_handle rb,
+    hipStream_t stream,
+    const float* x,
+    int K,
+    int B,
+    const LinearGroupItem* items,
+    int n_items,
+    void* scratch_fp16,
+    size_t scratch_bytes);
+
+// Decode GEMV (B <= 8) reusing the already-populated global block_q8_1 buffer (zero k_quant_q8_1 launch!).
+void hip_linear_prequant(
+    hipStream_t stream,
+    const void* W,
+    GGMLType w_type,
+    float* y,
+    int M,
+    int K,
+    int B);
+
 // ============================================================================
 // Hyper-Connection (HC) kernels
 // ============================================================================
@@ -188,7 +218,8 @@ void hip_gdn_and_norm(
     float* ssm_state,            // [32, 128, 128] F32 (in/out)
     float* ssm_state_snap,       // optional [B, 32, 128, 128] snapshot for MTP rollback
     float* out_normed,           // [B, 4096] F32
-    int B, float eps);
+    int B, float eps,
+    bool quant_q8_out = false);
 
 // ============================================================================
 // QSA Full Attention + Indexer kernels (10 layers + blk.40 MTP)
@@ -254,7 +285,8 @@ void hip_qsa_flash_attn(
     int pos_start,
     const DynamicStepParams* d_dyn,
     int B,
-    float kq_scale);
+    float kq_scale,
+    bool quant_q8_out = false);
 
 // ============================================================================
 // Hybrid MoE Router + GPU MoE (VRAM + Zero-Copy PCIe) + Shared Expert
@@ -288,7 +320,8 @@ void hip_moe_gpu_exec(
     float* moe_out,              // [B, n_embd]
     int B,
     int n_embd,
-    int n_ff);
+    int n_ff,
+    bool x_already_q8 = false);
 
 // Batched zero-sync Prefill VRAM MoE: executes ALL active VRAM experts of a layer in 2 kernel launches!
 struct PrefillExpertGroup {
@@ -386,5 +419,14 @@ void hip_apply_penalties(hipStream_t stream, float* logits, int vocab_size,
 // Optionally also writes out_argmax[b] = out_topk[b * 64].id.
 void hip_topk64(hipStream_t stream, const float* logits, TopKItem* out_topk, int32_t* out_argmax,
                 int vocab_size, int B);
+
+// Single-launch vectorized snapshot rollback (replaces 61 separate hipMemcpyAsync D2D calls!)
+struct RollbackEntry {
+    float*       dst;
+    const float* snap_base;
+    uint32_t     n_floats;
+    uint32_t     pad;
+};
+void hip_rollback_snapshots(hipStream_t stream, const RollbackEntry* d_entries, int n_entries, int snap_idx);
 
 } // namespace rq

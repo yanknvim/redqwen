@@ -32,6 +32,9 @@ enum class GGMLType : uint32_t {
     IQ4_XS  = 23,
     IQ1_M   = 29,
     BF16    = 30,
+    // Internal load-time repacked K-quant formats (16-byte aligned, pre-expanded fp16 d*sc / dmin*m)
+    Q4_K_RPK = 128,
+    Q5_K_RPK = 129,
 };
 
 constexpr int QK8_0  = 32;
@@ -141,6 +144,19 @@ struct block_iq4_xs {
     uint8_t  qs[QK_K / 2];
 };
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs size");
+
+struct block_q4_K_rpk {
+    uint16_t dm[16];       // 8 pairs of (fp16(d*sc[j]), fp16(dmin*m[j])) = 32 B
+    uint8_t  qs[QK_K / 2]; // 128 B
+};
+static_assert(sizeof(block_q4_K_rpk) == 160, "block_q4_K_rpk size");
+
+struct block_q5_K_rpk {
+    uint16_t dm[16];       // 8 pairs of (fp16(d*sc[j]), fp16(dmin*m[j])) = 32 B
+    uint8_t  qh[QK_K / 8]; // 32 B
+    uint8_t  qs[QK_K / 2]; // 128 B
+};
+static_assert(sizeof(block_q5_K_rpk) == 192, "block_q5_K_rpk size");
 #pragma pack(pop)
 
 static constexpr int8_t KVALUES_IQ4NL[16] = {
@@ -298,6 +314,16 @@ static inline void quantize_q8_0_to_q6_K(const block_q8_0* src, block_q6_K* dst,
     }
 }
 
+static inline void quantize_bf16_to_q6_K(const uint16_t* src, block_q6_K* dst, size_t n_elems) {
+    const size_t nb_k = n_elems / QK_K;
+    float tmp[QK_K];
+    for (size_t bk = 0; bk < nb_k; ++bk) {
+        const uint16_t* s = src + bk * QK_K;
+        for (int i = 0; i < QK_K; ++i) tmp[i] = bf16_to_fp32(s[i]);
+        quantize_block_q6_K(tmp, dst[bk]);
+    }
+}
+
 static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     if (j < 4) {
         *d = q[j] & 63;
@@ -305,6 +331,57 @@ static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t
     } else {
         *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
         *m = (q[j + 4] >>  4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+static inline void quantize_q4_K_to_q6_K(const block_q4_K* src, block_q6_K* dst, size_t n_blocks) {
+    float tmp[QK_K];
+    for (size_t bk = 0; bk < n_blocks; ++bk) {
+        const block_q4_K& b = src[bk];
+        float d = fp16_to_fp32(b.d);
+        float dmin = fp16_to_fp32(b.dmin);
+        for (int g = 0; g < 4; ++g) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(2 * g,     b.scales, &sc1, &m1);
+            get_scale_min_k4(2 * g + 1, b.scales, &sc2, &m2);
+            float d1 = d * sc1, mn1 = dmin * m1;
+            float d2 = d * sc2, mn2 = dmin * m2;
+            const uint8_t* qs = b.qs + g * 32;
+            for (int l = 0; l < 32; ++l) {
+                tmp[g * 64 + l]      = d1 * (float)(qs[l] & 0xF) - mn1;
+                tmp[g * 64 + 32 + l] = d2 * (float)(qs[l] >> 4)  - mn2;
+            }
+        }
+        quantize_block_q6_K(tmp, dst[bk]);
+    }
+}
+
+static inline void repack_q4_K(const block_q4_K* src, block_q4_K_rpk* dst, size_t n_blocks) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        float d = fp16_to_fp32(src[b].d);
+        float dmin = fp16_to_fp32(src[b].dmin);
+        for (int j = 0; j < 8; ++j) {
+            uint8_t sc, m;
+            get_scale_min_k4(j, src[b].scales, &sc, &m);
+            dst[b].dm[2 * j + 0] = fp32_to_fp16(d * (float)sc);
+            dst[b].dm[2 * j + 1] = fp32_to_fp16(dmin * (float)m);
+        }
+        std::memcpy(dst[b].qs, src[b].qs, sizeof(src[b].qs));
+    }
+}
+
+static inline void repack_q5_K(const block_q5_K* src, block_q5_K_rpk* dst, size_t n_blocks) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        float d = fp16_to_fp32(src[b].d);
+        float dmin = fp16_to_fp32(src[b].dmin);
+        for (int j = 0; j < 8; ++j) {
+            uint8_t sc, m;
+            get_scale_min_k4(j, src[b].scales, &sc, &m);
+            dst[b].dm[2 * j + 0] = fp32_to_fp16(d * (float)sc);
+            dst[b].dm[2 * j + 1] = fp32_to_fp16(dmin * (float)m);
+        }
+        std::memcpy(dst[b].qh, src[b].qh, sizeof(src[b].qh));
+        std::memcpy(dst[b].qs, src[b].qs, sizeof(src[b].qs));
     }
 }
 
@@ -325,8 +402,10 @@ static inline size_t ggml_type_block_size(GGMLType t) {
         case GGMLType::IQ3_XXS: return QK_K;
         case GGMLType::IQ3_S:   return QK_K;
         case GGMLType::IQ1_S:   return QK_K;
-        case GGMLType::IQ1_M:   return QK_K;
-        case GGMLType::IQ4_XS:  return QK_K;
+        case GGMLType::IQ1_M:    return QK_K;
+        case GGMLType::IQ4_XS:   return QK_K;
+        case GGMLType::Q4_K_RPK: return QK_K;
+        case GGMLType::Q5_K_RPK: return QK_K;
         default: return 0;
     }
 }
@@ -348,8 +427,10 @@ static inline size_t ggml_type_byte_size(GGMLType t) {
         case GGMLType::IQ3_XXS: return sizeof(block_iq3_xxs);
         case GGMLType::IQ3_S:   return sizeof(block_iq3_s);
         case GGMLType::IQ1_S:   return sizeof(block_iq1_s);
-        case GGMLType::IQ1_M:   return sizeof(block_iq1_m);
-        case GGMLType::IQ4_XS:  return sizeof(block_iq4_xs);
+        case GGMLType::IQ1_M:    return sizeof(block_iq1_m);
+        case GGMLType::IQ4_XS:   return sizeof(block_iq4_xs);
+        case GGMLType::Q4_K_RPK: return sizeof(block_q4_K_rpk);
+        case GGMLType::Q5_K_RPK: return sizeof(block_q5_K_rpk);
         default: return 0;
     }
 }
@@ -375,8 +456,10 @@ static inline const char* ggml_type_name(GGMLType t) {
         case GGMLType::IQ3_XXS: return "IQ3_XXS";
         case GGMLType::IQ3_S:   return "IQ3_S";
         case GGMLType::IQ1_S:   return "IQ1_S";
-        case GGMLType::IQ1_M:   return "IQ1_M";
-        case GGMLType::IQ4_XS:  return "IQ4_XS";
+        case GGMLType::IQ1_M:    return "IQ1_M";
+        case GGMLType::IQ4_XS:   return "IQ4_XS";
+        case GGMLType::Q4_K_RPK: return "Q4_K_RPK";
+        case GGMLType::Q5_K_RPK: return "Q5_K_RPK";
         default: return "UNKNOWN";
     }
 }
