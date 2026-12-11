@@ -1272,7 +1272,8 @@ void RedQwenEngine::run_layer_moe(int il, const LayerWeights& lw, const float* x
         // Fused HC combine (+ optional next-layer hc_norm + Q8_1 quant): waits for CPU mailbox (if used) and adds gpu_moe + shexp + cpu_moe into res_hc!
         hip_hc_combine(stream_, res_hc, d_moe_out_, d_shexp_out_, inject,
                        use_mb ? d_mailbox_ : nullptr, step, d_dyn, (uint32_t)il, cfg_.n_embd, cfg_.hc, B,
-                       next_norm_w, next_norm_w ? d_xn_ : nullptr, cfg_.rms_eps);
+                       next_norm_w, next_norm_w ? d_xn_ : nullptr, cfg_.rms_eps,
+                       use_mb ? &d_gpu_moe_list_->skip_step : nullptr);
         return;
     }
 
@@ -1289,9 +1290,11 @@ void RedQwenEngine::run_layer_moe(int il, const LayerWeights& lw, const float* x
                1, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
     hip_shexp_gate_apply(stream_, d_shexp_out_, d_shexp_gate_, cfg_.n_embd, B);
 
-    // Copy router logits and x_in to pinned host staging for exact expert grouping (full PCIe 5.0 DMA!)
+    // Copy router logits (and x_in only if hybrid CPU prefill can run) to pinned host staging
     HIP_CHECK(hipMemcpyAsync(h_prefill_router_, d_router_logits_, (size_t)B * cfg_.n_experts * 4, hipMemcpyDeviceToHost, stream_));
-    HIP_CHECK(hipMemcpyAsync(h_prefill_x_, x_in, (size_t)B * cfg_.n_embd * 4, hipMemcpyDeviceToHost, stream_));
+    if (opts_.enable_hybrid_cpu && !all_experts_in_vram_) {
+        HIP_CHECK(hipMemcpyAsync(h_prefill_x_, x_in, (size_t)B * cfg_.n_embd * 4, hipMemcpyDeviceToHost, stream_));
+    }
     HIP_CHECK(hipStreamSynchronize(stream_));
 
     // Top-8 routing on host + split into GPU groups (ALL VRAM experts + low-count RAM Zero-Copy!) and CPU tasks!
@@ -1329,10 +1332,10 @@ void RedQwenEngine::run_layer_moe(int il, const LayerWeights& lw, const float* x
     }
 
     // Partition active experts:
-    // - ALL VRAM experts + HEAVIEST RAM experts (highest compute intensity!) -> GPU!
-    //   * count <= 8  -> 2-launch zero-sync k_moe_prefill_gu/down (reads each expert strictly ONCE!)
-    //   * count >  8  -> single-read FP16 dequant + rocBLAS Tensor-Core GEMM (26.6 TFLOPS!)
-    // - LIGHTEST ~25% of RAM experts (lowest token counts) -> CPU Zen 5 AVX-512 in parallel!
+    // - ALL VRAM experts + HEAVIEST RAM experts -> GPU!
+    //   * count <= 64 -> zero-LDS pre-quantized k_moe_prefill_gu/down (L2/Infinity-Cache hit!)
+    //   * count >  64 -> single-read FP16 dequant + rocBLAS Tensor-Core GEMM!
+    // - LIGHTEST ~12.5% of RAM pairs -> CPU Zen 5 AVX-512 in parallel (hidden inside GPU window!)
     std::vector<int> active_ram_exps;
     std::vector<PrefillExpertGroup> gpu_small_groups, gpu_large_groups;
     std::vector<int32_t> gpu_tids;
@@ -1350,8 +1353,8 @@ void RedQwenEngine::run_layer_moe(int il, const LayerWeights& lw, const float* x
         pg.start  = (int32_t)gpu_tids.size();
         pg.count  = (int32_t)grp.size();
         pg.pad    = 0;
-        if (pg.count <= 8) gpu_small_groups.push_back(pg);
-        else               gpu_large_groups.push_back(pg);
+        if (pg.count <= 64) gpu_small_groups.push_back(pg);
+        else                gpu_large_groups.push_back(pg);
         for (const auto& pr : grp) {
             gpu_tids.push_back(pr.first);
             gpu_wts.push_back(pr.second);
@@ -2234,77 +2237,180 @@ bool RedQwenEngine::save_expert_stats(const std::string& path) const {
     return true;
 }
 
-void RedQwenEngine::profile_single_token(int32_t tok) {
+void RedQwenEngine::profile_single_token(int32_t tok, int B) {
+    if (B < 1) B = 1;
+    if (B > 4) B = 4;
     auto t_ms = []() {
         return std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     };
-    auto sync_dt = [&](double& acc, double& t0) {
-        HIP_CHECK(hipStreamSynchronize(stream_));
-        double now = t_ms();
-        acc += (now - t0);
-        t0 = now;
+
+    enum ProfCat {
+        PC_EMBD_H2D = 0, PC_PLE, PC_HC_ATTN,
+        PC_SSM_IN, PC_SSM_PREP, PC_SSM_GDN, PC_SSM_OUT,
+        PC_QSA_IN, PC_QSA_IDX, PC_QSA_PREP, PC_QSA_ATTN, PC_QSA_OUT,
+        PC_HC_COMB_A, PC_HC_FFN,
+        PC_ROUTER, PC_MOE_DISP, PC_MOE_GPU, PC_SHEXP, PC_HC_COMB_F,
+        PC_HEAD_HC, PC_HEAD_LM, PC_HEAD_SAMP,
+        PC_COUNT
+    };
+    static const char* kCatNames[PC_COUNT] = {
+        "embd_h2d", "ple", "hc_attn",
+        "ssm_in", "ssm_prep", "ssm_gdn", "ssm_out",
+        "qsa_in", "qsa_idx", "qsa_prep", "qsa_attn", "qsa_out",
+        "hc_comb_a", "hc_ffn",
+        "router", "moe_disp", "moe_gpu", "shexp", "hc_comb_f",
+        "head_hc", "head_lm", "head_samp"
     };
 
-    double d_embd = 0, d_ple = 0, d_hc = 0, d_ssm = 0, d_qsa = 0;
-    double d_router = 0, d_moe_gpu = 0, d_shexp = 0, d_cpu_wait = 0, d_head = 0;
+    // Pre-allocate HIP events for zero-sync GPU-side profiling (~600 events)
+    std::vector<hipEvent_t> evs;
+    std::vector<int> ev_cat;
+    evs.reserve(700);
+    ev_cat.reserve(700);
+    auto make_ev = [&]() -> hipEvent_t {
+        hipEvent_t e;
+        HIP_CHECK(hipEventCreate(&e));
+        evs.push_back(e);
+        return e;
+    };
+    auto mark = [&](int cat) {
+        hipEvent_t e = make_ev();
+        HIP_CHECK(hipEventRecord(e, stream_));
+        ev_cat.push_back(cat);
+    };
 
+    int32_t toks[4];
+    for (int i = 0; i < B; ++i) toks[i] = tok + i;
     int pos_start = pos_;
-    double t0 = t_ms();
-    compute_token_embd_host(&tok, 1, h_embd_stage_);
-    compute_ple_embd_host(&tok, 1, pos_start, h_ple_stage_);
-    if ((int)token_history_.size() < pos_start + 1) token_history_.resize(pos_start + 1);
-    token_history_[pos_start] = tok;
-    HIP_CHECK(hipMemcpyAsync(d_embd_in_, h_embd_stage_, cfg_.n_embd * 4, hipMemcpyHostToDevice, stream_));
-    if (cfg_.ple_layer >= 0)
-        HIP_CHECK(hipMemcpyAsync(d_ple_embd_, h_ple_stage_, cfg_.n_embd * 4, hipMemcpyHostToDevice, stream_));
-    hip_hc_init(stream_, d_embd_in_, d_res_hc_, cfg_.n_embd, cfg_.hc, 1);
-    sync_dt(d_embd, t0);
+    if (pos_start + B > max_ctx_) pos_start = 16;
+    if ((int)token_history_.size() < pos_start + B) token_history_.resize(pos_start + B);
+    for (int i = 0; i < B; ++i) token_history_[pos_start + i] = toks[i];
+
+    double th0 = t_ms();
+    compute_token_embd_host(toks, B, h_embd_stage_);
+    compute_ple_embd_host(toks, B, pos_start, h_ple_stage_);
+    double host_embd_ms = t_ms() - th0;
+
+    const bool save_snap = (B > 1 && has_mtp_);
+    const bool all_logits = (B > 1);
+    const int  n_out = all_logits ? B : 1;
+
+    // Initial timestamp before any GPU work
+    hipEvent_t ev_start = make_ev();
+    HIP_CHECK(hipEventRecord(ev_start, stream_));
+
+    HIP_CHECK(hipMemcpyAsync(d_embd_in_, h_embd_stage_, (size_t)B * cfg_.n_embd * 4, hipMemcpyHostToDevice, stream_));
+    if (cfg_.ple_layer >= 0) {
+        HIP_CHECK(hipMemcpyAsync(d_ple_embd_, h_ple_stage_, (size_t)B * cfg_.n_embd * 4, hipMemcpyHostToDevice, stream_));
+    }
+    hip_hc_init(stream_, d_embd_in_, d_res_hc_, cfg_.n_embd, cfg_.hc, B);
+    mark(PC_EMBD_H2D);
 
     for (int il = 0; il < cfg_.n_layers; ++il) {
         const auto& lw = layers_[il];
         auto& ls = states_[il];
         if (lw.has_ple) {
-            hip_linear(rocblas_, stream_, lw.ple_key.ptr, lw.ple_key.type, d_ple_embd_, d_ple_key_,
-                       cfg_.hc * cfg_.n_embd, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-            hip_linear(rocblas_, stream_, lw.ple_value.ptr, lw.ple_value.type, d_ple_embd_, d_ple_val_,
-                       cfg_.n_embd, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            LinearGroupItem ple_in[2] = {
+                { lw.ple_key.ptr,   lw.ple_key.type,   d_ple_key_, cfg_.hc * cfg_.n_embd },
+                { lw.ple_value.ptr, lw.ple_value.type, d_ple_val_, cfg_.n_embd           },
+            };
+            hip_linear_grouped(rocblas_, stream_, d_ple_embd_, cfg_.n_embd, B, ple_in, 2, d_gemm_scratch_, d_gemm_scratch_bytes_);
             hip_ple_apply(stream_, d_res_hc_, d_ple_key_, d_ple_val_,
                           (const float*)lw.ple_norm_key.ptr, (const float*)lw.ple_norm_query.ptr,
                           (const float*)lw.ple_norm_conv.ptr, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
-                          ls.ple_conv_hist, nullptr, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
-            sync_dt(d_ple, t0);
+                          ls.ple_conv_hist, save_snap ? ls.ple_conv_hist_snap : nullptr,
+                          cfg_.n_embd, cfg_.hc, B, cfg_.rms_eps);
+            mark(PC_PLE);
         }
 
-        run_hc_mix(lw, false, d_res_hc_, d_mixed_, d_hc_inj_, 1);
-        sync_dt(d_hc, t0);
+        bool attn_pre_normed = (il > 0 && !lw.has_ple);
+        run_hc_mix(lw, false, d_res_hc_, d_mixed_, d_hc_inj_, B, attn_pre_normed);
+        mark(PC_HC_ATTN);
 
         if (lw.is_recr) {
-            run_layer_ssm(il, d_mixed_, d_block_out_, 1, false);
-            sync_dt(d_ssm, t0);
+            LinearGroupItem ssm_in[2] = {
+                { lw.attn_qkv_gate.ptr,  lw.attn_qkv_gate.type,  d_qkvz_, 12288 },
+                { lw.ssm_beta_alpha.ptr, lw.ssm_beta_alpha.type, d_ba_,   64    },
+            };
+            hip_linear_grouped(rocblas_, stream_, d_mixed_, cfg_.n_embd, B, ssm_in, 2, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            mark(PC_SSM_IN);
+
+            hip_ssm_prep(stream_, d_qkvz_, d_ba_, (const float*)lw.ssm_conv1d.ptr,
+                         (const float*)lw.ssm_dt_bias.ptr, (const float*)lw.ssm_a.ptr,
+                         ls.conv_state, save_snap ? ls.conv_state_snap : nullptr,
+                         d_ssm_q_, d_ssm_k_, d_ssm_v_, d_ssm_g_, d_ssm_beta_, B, cfg_.rms_eps);
+            mark(PC_SSM_PREP);
+
+            bool fuse_q8 = (lw.ssm_out.type != GGMLType::BF16 && lw.ssm_out.type != GGMLType::F32);
+            hip_gdn_and_norm(stream_, d_ssm_q_, d_ssm_k_, d_ssm_v_, d_ssm_g_, d_ssm_beta_,
+                             d_qkvz_, (const float*)lw.ssm_norm.ptr,
+                             ls.ssm_state, save_snap ? ls.ssm_state_snap : nullptr,
+                             d_ssm_normed_, B, cfg_.rms_eps, fuse_q8);
+            mark(PC_SSM_GDN);
+
+            if (fuse_q8) hip_linear_prequant(stream_, lw.ssm_out.ptr, lw.ssm_out.type, d_block_out_, cfg_.n_embd, 4096, B);
+            else         hip_linear(rocblas_, stream_, lw.ssm_out.ptr, lw.ssm_out.type, d_ssm_normed_, d_block_out_, cfg_.n_embd, 4096, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            mark(PC_SSM_OUT);
         } else {
-            run_layer_qsa(il, lw, ls, d_mixed_, d_block_out_, pos_start, nullptr, 0, 1);
-            sync_dt(d_qsa, t0);
+            LinearGroupItem qsa_in[5] = {
+                { lw.attn_q.ptr,     lw.attn_q.type,     d_qsa_qfull_, cfg_.n_head * cfg_.head_dim * 2     },
+                { lw.idx_k_proj.ptr, lw.idx_k_proj.type, d_idx_k_,     cfg_.idx_head_dim                   },
+                { lw.idx_q_proj.ptr, lw.idx_q_proj.type, d_idx_q_raw_, cfg_.idx_n_head * cfg_.idx_head_dim },
+                { lw.attn_k.ptr,     lw.attn_k.type,     d_qsa_k_,     cfg_.n_head_kv * cfg_.head_dim      },
+                { lw.attn_v.ptr,     lw.attn_v.type,     d_qsa_v_,     cfg_.n_head_kv * cfg_.head_dim      },
+            };
+            hip_linear_grouped(rocblas_, stream_, d_mixed_, cfg_.n_embd, B, qsa_in, 5, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            mark(PC_QSA_IN);
+
+            hip_qsa_indexer_prep(stream_, d_idx_k_, d_idx_q_raw_,
+                                 (const float*)lw.idx_k_norm.ptr, (const float*)lw.idx_q_norm.ptr,
+                                 ls.idx_k_raw, ls.idx_k_pool, d_idx_q_,
+                                 pos_start, nullptr, B, cfg_.rms_eps, cfg_.rope_theta);
+            hip_qsa_indexer_topk(stream_, d_idx_q_, ls.idx_k_pool, d_idx_scores_, d_idx_topk_,
+                                 pos_start, nullptr, 0, B);
+            mark(PC_QSA_IDX);
+
+            hip_qsa_qkv_prep(stream_, d_qsa_qfull_, d_qsa_k_, d_qsa_v_,
+                             (const float*)lw.attn_q_norm.ptr, (const float*)lw.attn_k_norm.ptr,
+                             d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
+                             pos_start, nullptr, B, cfg_.rms_eps, cfg_.rope_theta);
+            mark(PC_QSA_PREP);
+
+            float kq_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
+            bool fuse_q8 = (lw.attn_output.type != GGMLType::BF16 && lw.attn_output.type != GGMLType::F32);
+            hip_qsa_flash_attn(stream_, d_qsa_q_, d_qsa_gate_, ls.k_cache, ls.v_cache,
+                               d_idx_topk_, d_qsa_out_, d_qsa_partial_, pos_start, nullptr, B, kq_scale, fuse_q8);
+            mark(PC_QSA_ATTN);
+
+            if (fuse_q8) hip_linear_prequant(stream_, lw.attn_output.ptr, lw.attn_output.type, d_block_out_, cfg_.n_embd, cfg_.n_head * cfg_.head_dim, B);
+            else         hip_linear(rocblas_, stream_, lw.attn_output.ptr, lw.attn_output.type, d_qsa_out_, d_block_out_, cfg_.n_embd, cfg_.n_head * cfg_.head_dim, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+            mark(PC_QSA_OUT);
         }
 
-        hip_hc_combine(stream_, d_res_hc_, d_block_out_, nullptr, d_hc_inj_, nullptr, 0, nullptr, 0, cfg_.n_embd, cfg_.hc, 1);
-        run_hc_mix(lw, true, d_res_hc_, d_mixed_, d_hc_inj_, 1);
-        sync_dt(d_hc, t0);
+        hip_hc_combine(stream_, d_res_hc_, d_block_out_, nullptr, d_hc_inj_, nullptr, 0, nullptr, 0, cfg_.n_embd, cfg_.hc, B,
+                       (const float*)lw.hc_ffn_norm.ptr, d_xn_, cfg_.rms_eps);
+        mark(PC_HC_COMB_A);
 
-        // MoE detailed timing
+        run_hc_mix(lw, true, d_res_hc_, d_mixed_, d_hc_inj_, B, true);
+        mark(PC_HC_FFN);
+
         hip_linear(rocblas_, stream_, lw.ffn_gate_inp.ptr, lw.ffn_gate_inp.type, d_mixed_, d_router_logits_,
-                   cfg_.n_experts, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-        bool use_mb = opts_.enable_hybrid_cpu && (opts_.cpu_ram_share > 0.0f);
+                   cfg_.n_experts, cfg_.n_embd, B, d_gemm_scratch_, d_gemm_scratch_bytes_);
+        mark(PC_ROUTER);
+
+        bool use_mb = opts_.enable_hybrid_cpu && !all_experts_in_vram_ && (opts_.cpu_ram_share > 0.0f);
         uint32_t step = use_mb ? (++mailbox_step_) : 0;
         hip_moe_route_and_dispatch(stream_, d_router_logits_, d_mixed_, lw.d_exps,
                                    d_gpu_moe_list_, d_moe_out_, use_mb ? d_mailbox_ : nullptr,
-                                   step, nullptr, 0, il, 1, cfg_.n_embd,
+                                   step, nullptr, 0, il, B, cfg_.n_embd,
                                    use_mb ? opts_.cpu_ram_share : 0.0f, nullptr);
-        sync_dt(d_router, t0);
+        mark(PC_MOE_DISP);
 
+        bool x_q8_ready = (lw.ffn_gate_inp.type == GGMLType::Q8_0 && cfg_.n_experts >= 256);
         hip_moe_gpu_exec(stream_, d_mixed_, lw.d_exps, d_gpu_moe_list_,
-                         d_moe_h_, d_moe_out_, 1, cfg_.n_embd, cfg_.n_ff_exp);
-        sync_dt(d_moe_gpu, t0);
+                         d_moe_h_, d_moe_out_, B, cfg_.n_embd, cfg_.n_ff_exp, x_q8_ready);
+        mark(PC_MOE_GPU);
 
         hip_shexp_fused(stream_, d_mixed_,
                         lw.ffn_gate_shexp.ptr, lw.ffn_gate_shexp.type,
@@ -2312,31 +2418,60 @@ void RedQwenEngine::profile_single_token(int32_t tok) {
                         lw.ffn_down_shexp.ptr, lw.ffn_down_shexp.type,
                         (const float*)lw.ffn_gate_inp_shexp.ptr,
                         d_shexp_h_, d_shexp_gate_, d_shexp_out_,
-                        cfg_.n_embd, cfg_.n_ff_shexp, 1);
-        sync_dt(d_shexp, t0);
+                        cfg_.n_embd, cfg_.n_ff_shexp, B);
+        mark(PC_SHEXP);
 
+        const bool fuse_head_norm = (il + 1 == cfg_.n_layers && (all_logits || B == 1) && hc_head_q6k_);
+        const float* next_attn_norm = (il + 1 < cfg_.n_layers && !layers_[il + 1].has_ple)
+                                    ? (const float*)layers_[il + 1].hc_attn_norm.ptr
+                                    : (fuse_head_norm ? (const float*)d_hc_head_norm_.ptr : nullptr);
         hip_hc_combine(stream_, d_res_hc_, d_moe_out_, d_shexp_out_, d_hc_inj_,
-                       use_mb ? d_mailbox_ : nullptr, step, nullptr, 0, cfg_.n_embd, cfg_.hc, 1);
-        sync_dt(d_cpu_wait, t0);
+                       use_mb ? d_mailbox_ : nullptr, step, nullptr, 0, cfg_.n_embd, cfg_.hc, B,
+                       next_attn_norm, next_attn_norm ? d_xn_ : nullptr, cfg_.rms_eps,
+                       use_mb ? &d_gpu_moe_list_->skip_step : nullptr);
+        mark(PC_HC_COMB_F);
     }
-    pos_ += 1;
+    pos_ = pos_start + B;
 
-    int hc_dim = cfg_.hc * cfg_.n_embd;
-    hip_hc_norm(stream_, d_res_hc_, (const float*)d_hc_head_norm_.ptr, d_xn_, cfg_.n_embd, cfg_.hc, 1, cfg_.rms_eps);
-    hip_linear(rocblas_, stream_, d_hc_head_down_.ptr, d_hc_head_down_.type, d_xn_, d_hc_lo_,
-               cfg_.hc_lr, hc_dim, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_scale_silu(stream_, d_hc_lo_, cfg_.hc_lr, 1.0f / (float)cfg_.hc);
-    hip_linear(rocblas_, stream_, d_hc_head_up_.ptr, d_hc_head_up_.type, d_hc_lo_, d_hc_gate_,
-               hc_dim, cfg_.hc_lr, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_hc_pre_gated(stream_, d_xn_, d_hc_gate_, d_mixed_, cfg_.n_embd, cfg_.hc, 1);
+    const float* head_in = all_logits ? d_res_hc_ : (d_res_hc_ + (size_t)(B - 1) * 8192);
+    if (hc_head_q6k_) {
+        hip_hc_mix_fast(stream_, head_in, (const float*)d_hc_head_norm_.ptr,
+                        d_hc_head_down_.ptr, d_hc_head_down_.type,
+                        d_hc_head_up_.ptr, d_hc_head_up_.type, true,
+                        d_xn_, d_hc_lo_, d_mixed_, d_hc_inj_,
+                        cfg_.n_embd, cfg_.hc, cfg_.hc_lr, n_out, cfg_.rms_eps, true);
+    }
+    mark(PC_HEAD_HC);
+
     hip_linear(rocblas_, stream_, d_output_.ptr, d_output_.type, d_mixed_, d_logits_,
-               cfg_.n_vocab, cfg_.n_embd, 1, d_gemm_scratch_, d_gemm_scratch_bytes_);
-    hip_argmax(stream_, d_logits_, d_argmax_, cfg_.n_vocab, 1);
-    sync_dt(d_head, t0);
+               cfg_.n_vocab, cfg_.n_embd, n_out, d_gemm_scratch_, d_gemm_scratch_bytes_);
+    mark(PC_HEAD_LM);
 
-    double tot = d_embd + d_ple + d_hc + d_ssm + d_qsa + d_router + d_moe_gpu + d_shexp + d_cpu_wait + d_head;
-    printf("[Profile share=%.2f] tot=%.2fms | embd/PLE=%.2f ple_blk=%.2f hc=%.2f ssm=%.2f qsa=%.2f router=%.2f moe_gpu=%.2f shexp=%.2f cpu_wait+comb=%.2f head=%.2f\n",
-           opts_.cpu_ram_share, tot, d_embd, d_ple, d_hc, d_ssm, d_qsa, d_router, d_moe_gpu, d_shexp, d_cpu_wait, d_head);
+    hip_argmax(stream_, d_logits_, d_argmax_, cfg_.n_vocab, n_out);
+    mark(PC_HEAD_SAMP);
+
+    HIP_CHECK(hipStreamSynchronize(stream_));
+
+    double acc[PC_COUNT] = {};
+    int    cnt[PC_COUNT] = {};
+    for (size_t i = 0; i < ev_cat.size(); ++i) {
+        float dt = 0.0f;
+        HIP_CHECK(hipEventElapsedTime(&dt, evs[i], evs[i + 1]));
+        acc[ev_cat[i]] += (double)dt;
+        cnt[ev_cat[i]] += 1;
+    }
+    float total_gpu_ms = 0.0f;
+    HIP_CHECK(hipEventElapsedTime(&total_gpu_ms, evs.front(), evs.back()));
+    for (auto e : evs) (void)hipEventDestroy(e);
+
+    printf("\n[HIP Event Profile B=%d snap=%d share=%.2f] GPU=%.3f ms (%.1f tok/s eq) | Host embd/PLE=%.3f ms\n",
+           B, (int)save_snap, opts_.cpu_ram_share, total_gpu_ms,
+           (total_gpu_ms > 0.0f ? 1000.0 / total_gpu_ms : 0.0), host_embd_ms);
+    for (int c = 0; c < PC_COUNT; ++c) {
+        if (cnt[c] == 0) continue;
+        printf("  %-12s : %6.3f ms (%5.1f%%)  [%2dx, %5.1f us/call]\n",
+               kCatNames[c], acc[c], 100.0 * acc[c] / total_gpu_ms, cnt[c], acc[c] * 1000.0 / cnt[c]);
+    }
 }
 
 } // namespace rq

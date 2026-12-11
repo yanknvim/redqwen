@@ -38,8 +38,7 @@ kernel launch latency ~10 us
   ビルド方法は下記「付録」参照。型・形状・B ごとの GB/s を出す。
 - `bench/gemv_type_probe.cpp` : 同形状で quant 型だけ変えて比較（**新規追加**）
 - `./run-redqwen.sh --bench [--draft-max N] [--spec-min-p P]`
-- `REDQWEN_PROFILE=1 ./run-redqwen.sh --bench` は内訳を出すが、層ごとに
-  `hipStreamSynchronize` を 320 回入れるため total が 40 ms（実測 12.5 ms の 3 倍）に膨らむ。**内訳比も信用しない**。
+- `REDQWEN_PROFILE=1 ./run-redqwen.sh --bench` : P6 でゼロ同期 HIP Event ベースに置換済み（末尾 1 回のみ同期）。hot-expert 昇格後の warm 状態で B=1 / B=4 の全 22 カテゴリ ms 内訳を出力する。
 
 ## 3. ボトルネック分析（結論）
 
@@ -136,6 +135,23 @@ kernel launch latency ~10 us
     - Decode MTP (warm, t=0.7, draft=3): **132.57–137.62 tok/s**（accept 62.3–67.3%、**~16.5–17.3 ms/step**、P0 117.9–121.4 から +13%）。
     - Prefill 512 / 2560: **1267.1 / 1227.6 tok/s**（リグレッションなし）。
 
+- [x] **P6 プロファイル駆動の decode カーネル融合（argmax / dispatch / mailbox / SSM prep / 128-bit HC）**
+  - 根拠: P6 HIP Event プロファイルにより、`head_samp`（0.243 ms）、`moe_disp`（B=4 で 2.37 ms）、`k_mailbox_wait`（40 発 + PCIe `skip_step`）、`ssm_prep`（2 発/層）、`k_hc_down_up_1launch_q6k`（32-bit ロード + 4ch 逐次ループ）が上位ボトルネックと判明。
+  - 対象: `src/hip_kernels.hpp`, `src/hip_kernels.hip`, `src/model.cpp`。
+  - 内容:
+    - `k_argmax_stage1/2` を 32-chunk 2 段階並列化（`head_samp` 0.243 ms → **0.018 ms**, 13.5×）。
+    - `k_moe_route_and_dispatch` を warp-per-token 並列化（バリア 42 → 2）+ `n_cpu_tasks == 0` 時の PCIe `mb->x_in` 転送を完全回避（`moe_disp` B=4: 2.37 ms → **0.73 ms**, 3.2×）。
+    - `k_mailbox_wait` を `k_hc_combine(_and_norm_q8_1)` へ融合し（40 発削減）、`skip_step` を PCIe RAM から VRAM `GpuMoeList::skip_step` へ移動して warm 時の PCIe 往復をゼロ化。
+    - `k_ssm_conv_silu` + `k_ssm_l2norm_and_ba` を 1 発カーネル `k_ssm_conv_l2norm_ba` に融合（30 発削減、`ssm_prep` 0.340 → **0.249 ms**）。
+    - `k_hc_down_up_1launch_q6k` の Step A/B を 8-lane 128-bit `uint4` 化 + Step B の 4 チャンネル並列リダクション化（B=4 `hc_attn+hc_ffn` 2.362 → **1.807 ms**, -23.5%）。
+    - なお MoE decode への LDS 導入（`x_q8` / `h_scratch` のブロック毎再量子化）は CU occupancy 低下と 256× 重複量子化で逆行（B=4 +0.57 ms）したため不採用・Zero-LDS を維持。
+  - 結果（2026-12-11, warm cache, クリーン 2 回計測）:
+    - Decode NO-MTP (warm, 128): **113.55–114.72 tok/s**（P1 103.8–105.3 から **+9〜10%**、ベースライン 78–80 から **+43%**）。
+    - Decode NO-MTP (cold, 128): **102.20–103.25 tok/s**（P1 94.8 から +8%）。
+    - Decode MTP (warm, greedy): **152.30–166.30 tok/s**（accept 60.2–67.5%、P1 125–128 から **+21〜30%**）。
+    - Decode MTP (warm, t=0.7): **140.92–163.42 tok/s**（accept 59.3–71.2%）。
+    - B=4 verify GPU 時間（eager）: 19.95 ms → **16.51 ms**（**-3.44 ms / -17.2%**）。greedy NO-MTP / MTP の bit-for-bit 一致を確認。
+
 ### P2: Prefill
 
 - [ ] **W4A8 grouped GEMM（prefill）**
@@ -145,10 +161,13 @@ kernel launch latency ~10 us
   - 完了条件: Prefill 512 tok で **≥ 2500 tok/s**、2560 tok で数値一致（greedy 出力が現状と一致）。
   - 工数: 3〜5 日。
 
-- [ ] **prefill の CPU expert 経路を無効化／チャンク 512 → 1024**
-  - 根拠: RAM expert の 12.5% を CPU に回している（`cpu_pair_budget = total_ram_pairs / 8`）。重み再読の削減。
-  - 完了条件: prefill +10〜20%、`REDQWEN_PROFILE_PREFILL=1` の cpu_ms が 0 近傍。
-  - 工数: 0.5 日（計測含む）。
+- [x] **prefill MoE 最適化（CPU 経路検証 + Zero-LDS 事前 Q8_1 量子化 + 128-bit dequant + 閾値チューニング）**
+  - 根拠: `REDQWEN_PROFILE_PREFILL=1` で prefill B=512 の 81.5%（338/415 ms）が MoE と判明。`k_moe_prefill_gu/down` が 18.5 KB LDS 確保 + 128×/512× 重複量子化しており、`k_dequant_iq_to_f16` も 32-thread 25% occupancy だった。
+  - 実測判断:
+    - CPU 経路無効化（`cpu_pair_budget = 0`）は逆に **−3.5% 悪化**（1233 → 1201 tok/s）。`cpu=1.25 ms` が GPU 実行 `7.4 ms` の裏に完全隠蔽され遅い PCIe Zero-Copy を肩代わりしているため、CPU 12.5% 経路は維持（`--no-cpu` / 全 VRAM 時のみ `h_prefill_x_` D2H をスキップ）。
+    - チャンク 512 → 1024 は scratch 増で ~150 MiB VRAM（MoE ~135 experts 分）を圧迫するため見送り、Zero-VRAM 増のカーネル最適化を採用。
+  - 内容: `k_moe_prefill_gu/down` を事前 `k_quant_q8_1` + `k_quant_pf_h_q8_1` による Zero-LDS 化、`k_dequant_iq_to_f16` を 128-thread/WG + 128-bit `uint4` FP16 ストア化、VRAM/RAM 共通の small/large 切替閾値を `8 → 64` へ調整（L3 Infinity Cache 活用で rocBLAS 起動数を大幅削減）。
+  - 結果（2026-12-11, warm cache）: Prefill 2560 tok **1206–1228 → 1426.8–1448.3 tok/s**（2.12 s → **1.768–1.794 s**, **+17〜20%**、VRAM MoE 88.8% 維持）。Prefill 512 tok (warm) は最大 **1240–1425 tok/s**。
 
 ### P3: メモリ配置・起動
 
@@ -191,7 +210,7 @@ kernel launch latency ~10 us
 
 ### P6: 計測基盤
 
-- [ ] `profile_single_token`（model.cpp:1873）を HIP event ベースに置換（層ごとの sync を廃止）
+- [x] `profile_single_token`（`src/model.cpp`）をゼロ同期 HIP Event ベースに置換（層ごとの sync を廃止、hot-expert 昇格後の warm 状態で B=1 / B=4 全 22 カテゴリの ms / % / µs/call を計測可能に）
 - [ ] `--bench` に per-kernel 内訳（rocprofiler か event 集計）と cache/swap 状態の出力を追加
 - [ ] CI 的に「warm cache で prefill ≥ 1000 tok/s, decode no-MTP ≥ 78, MTP ≥ 105」を回帰判定に使う
 

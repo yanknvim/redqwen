@@ -55,6 +55,7 @@ struct alignas(64) HybridMailbox {
 // Deduplicates active experts across tokens B=1..8 so each expert weight is read ONLY ONCE!
 struct GpuMoeList {
     int32_t n_unique;
+    uint32_t skip_step;         // VRAM copy of skip_step (avoids PCIe atomics when n_cpu_tasks == 0!)
     int32_t unique_exp[64];
     uint32_t tok_mask[64];      // bit t set if token t uses unique_exp[u]
     float   tok_wt[64][8];      // routing weight for token t on unique_exp[u]
@@ -162,7 +163,8 @@ void hip_hc_combine(hipStream_t stream, float* res_hc, const float* block_out, c
                     const float* inject, HybridMailbox* wait_mailbox, uint32_t wait_step,
                     const DynamicStepParams* d_dyn, uint32_t layer_off,
                     int n_embd, int hc, int B,
-                    const float* next_norm_w = nullptr, float* d_xn_out = nullptr, float eps = 1e-6f);
+                    const float* next_norm_w = nullptr, float* d_xn_out = nullptr, float eps = 1e-6f,
+                    const uint32_t* gpu_skip_step = nullptr);
 
 // Replicate embedding[B, n_embd] -> res_hc[B, hc * n_embd]
 void hip_hc_init(hipStream_t stream, const float* embd, float* res_hc, int n_embd, int hc, int B);

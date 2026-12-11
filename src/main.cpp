@@ -177,12 +177,7 @@ int main(int argc, char** argv) {
         printf("\n=== RedQwen Benchmark Suite (ctx=%d, MTP=%s, share=%.2f) ===\n",
                engine.max_ctx(), engine.has_mtp() ? "ON" : "OFF", engine.cpu_ram_share());
 
-        // Profile 1 single token breakdown + Prefill breakdown
-        if (std::getenv("REDQWEN_PROFILE")) {
-            engine.reset_state();
-            engine.profile_single_token(760);
-            engine.profile_single_token(761);
-        }
+        // Profile 1 single token breakdown + Prefill breakdown (run warm after hot-expert promotion below!)
 
         // Prefill 512 (warmup + measured)
         std::vector<int32_t> pp512(512);
@@ -255,6 +250,13 @@ int main(int argc, char** argv) {
                    r_mtp_warm.completion_tokens * 1000.0 / r_mtp_warm.decode_ms,
                    r_mtp_warm.mtp_accepted, r_mtp_warm.mtp_drafted,
                    r_mtp_warm.mtp_drafted > 0 ? 100.0 * r_mtp_warm.mtp_accepted / r_mtp_warm.mtp_drafted : 0.0);
+        }
+
+        if (std::getenv("REDQWEN_PROFILE")) {
+            // Warmup + measure B=1 and B=4 using zero-sync HIP Event profiler (warm VRAM experts!)
+            engine.profile_single_token(760, 1); // warmup
+            engine.profile_single_token(761, 1);
+            engine.profile_single_token(762, 4);
         }
 
         // Warm temp=0.7 sampling benchmark (GPU top-k 64)

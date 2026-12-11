@@ -226,7 +226,7 @@ public:
     // Hot-expert promotion / statistics / tuning
     void set_cpu_ram_share(float s) { opts_.cpu_ram_share = s; }
     float cpu_ram_share() const { return opts_.cpu_ram_share; }
-    void profile_single_token(int32_t tok);
+    void profile_single_token(int32_t tok, int B = 1);
     void reset_expert_stats();
     void decay_expert_stats(float factor = 0.85f);
     double get_vram_hit_rate() const;
