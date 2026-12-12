@@ -34,6 +34,11 @@ struct ChatMessage {
     std::string reasoning_content;
     std::string tool_call_id;
     std::vector<ToolCall> tool_calls;
+    // Optional verbatim token sequences cached from prior generations by this server
+    // (exact tokens after "<|im_start|>assistant\n" and before "<|im_end|>") to preserve
+    // bit-exact KV/SSM prefix cache across multi-turn tool calls (edit/write/etc.).
+    std::vector<int32_t> raw_assistant_tokens;
+    std::vector<int32_t> raw_assistant_tokens_no_reasoning;
 };
 
 class Qwen4Tokenizer {

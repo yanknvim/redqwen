@@ -1,6 +1,6 @@
 # RedQwen 推論高速化 TODO
 
-最終更新: 2026-12-11 / 対象: RX 9070 XT (gfx1201, 16 GiB) + Ryzen 7 9700X, NixOS, ROCm 7.2.4
+最終更新: 2026-12-12 / 対象: RX 9070 XT (gfx1201, 16 GiB) + Ryzen 7 9700X, NixOS, ROCm 7.2.4
 
 ---
 
@@ -202,6 +202,21 @@ kernel launch latency ~10 us
   - 工数: 大（学習基盤）。
 
 ### P5: サービング
+
+- [x] **マルチターン `tool_calls` 履歴の生トークン列キャッシュ（Prefix KV/SSM キャッシュ完全維持）**
+  - 根拠: `pi -ne -ns` 実測（8 タスク 57 ターン）で、全 LLM 時間の **43.8%（約 187 s / 427 s）** が Turn 2 以降の Prefix Cache ミスによる全量再 Prefill に消費されていた。`bash` 後は 25/25 (100%) ヒットする一方、`edit` 後は **0/14 (0%)**、`write` 後は **1/4 (25%)** しかヒットしていなかった。原因は `server.cpp` の `Json::oval`（引数キーの辞書順ソート）と `kv.second.dump()`（ネスト JSON の空白・改行正規化）、および `tokenizer.cpp` の `trim_ws`・BPE 再エンコードにより再構築トークン列が直前生成の生トークン列と 1 トークンでもズレ、SSM/DeltaNet の厳密一致判定（`generator.cpp`）で `cached = 0` にリセットされていたため。
+  - 対象: `src/tokenizer.hpp`, `src/tokenizer.cpp`, `src/generator.hpp`, `src/generator.cpp`, `src/server.hpp`, `src/server.cpp`。
+  - 内容:
+    - `GenerationResult::generated_tokens` に各生成で実際に発行された非停止トークン列を記録。
+    - `HttpServer` に最大 256 ターンのスレッドセーフな `CachedAssistantTurn` リングキャッシュを追加し、ストリーミング／非ストリーミング双方の `/v1/chat/completions` 完了時に `tool_call_id`・関数名・正規化引数 JSON・可視本文・`reasoning_content` と紐付けて生トークン列（`raw_tokens` および `i < last_user` 用の `raw_tokens_no_reasoning`）を保存。
+    - 次リクエスト受信時に `resolve_cached_assistant_turn` で意味的一致を検証して復元し、`Qwen4Tokenizer::format_chat` がそのまま verbatim 展開することで `engine_.token_history()` とビット完全一致を維持。
+  - 完了条件: `pi -ne -ns` のマルチターン `edit` / `write` / 複数ツール呼び出しワークロードで Turn 2 以降の Prefix Cache ヒット率が **100%** になること。
+  - 結果（2026-12-12, `pi -ne -ns` 実測）:
+    - 5 タスク計 87 リクエスト中、新規タスク初回（5 件）を除く **Turn 2 以降 82/82（100.0%）が Prefix Cache ヒット**（`edit` / `write` 含むキャッシュミス **0 件**、最大 36,291 tok まで連続ヒット）。
+    - T1（`write×2` 含む）: `38.01 s` → **`32.48 s`**（3 ターン、初回 `write×2` 直後に `cached=4650/4683` ヒット）。
+    - T2（マルチファイル `edit`）: `44.55 s`（10 ターン, `cache_read=25,305`）→ **`36.51 s`**（16 ターン, `cache_read=104,953`）。
+    - T3（C 言語 `edit` + ビルド検証）: `16.70 s` → **`12.46 s`**（**−25.4%**、`cache_read=17,644`）。
+    - T4（29.5K 長文読解 + `write`）: `59.39 s` → **`32.52 s`**（**−45.2% / 1.83× 高速化**、`cache_read` `31,073 → 60,435`）。
 
 - [ ] **continuous batching（2〜4 並列）**
   - 根拠: `server.cpp:808` の `gen_mu_` で直列化。B≤8 の検証は重み読みを共有するため集約 2〜3 倍が見込める。

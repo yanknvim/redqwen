@@ -28,6 +28,7 @@ struct GenerationResult {
     std::string content;
     std::string reasoning_content;
     std::string finish_reason = "stop"; // "stop", "length", "abort"
+    std::vector<int32_t> generated_tokens; // exact non-stop token IDs emitted in this generation
     int    prompt_tokens = 0;
     int    cached_prompt_tokens = 0;
     int    completion_tokens = 0;

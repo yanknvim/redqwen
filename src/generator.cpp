@@ -301,6 +301,7 @@ GenerationResult Generator::generate(const GenerationRequest& req) {
         total_generated_tokens_ += 1;
         tokens_since_promote_ += 1;
         full_hist.push_back(tok);
+        res.generated_tokens.push_back(tok);
 
         if (req.parse_thinking) {
             if (tok == tokenizer_.think_start_id()) {

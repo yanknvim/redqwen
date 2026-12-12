@@ -542,6 +542,101 @@ bool HttpServer::run() {
     return true;
 }
 
+static std::string canonicalize_json_str(const std::string& s) {
+    std::string trimmed = trim_ascii(s);
+    if (trimmed.empty()) return "{}";
+    Json j;
+    if (Json::parse(trimmed, j)) return j.dump();
+    return trimmed;
+}
+
+void HttpServer::resolve_cached_assistant_turn(ChatMessage& cm,
+                                               const std::vector<std::string>& incoming_args_canonical) {
+    if (cm.role != "assistant") return;
+    std::string in_content = trim_ascii(cm.content);
+    std::string in_reason  = trim_ascii(cm.reasoning_content);
+
+    std::lock_guard<std::mutex> lk(turn_cache_mu_);
+    for (auto it = turn_cache_.rbegin(); it != turn_cache_.rend(); ++it) {
+        const auto& e = *it;
+        if (!cm.tool_calls.empty()) {
+            if (e.tool_call_ids.size() != cm.tool_calls.size()) continue;
+            bool ok = true;
+            for (size_t k = 0; k < cm.tool_calls.size(); ++k) {
+                if (e.tool_call_ids[k] != cm.tool_calls[k].id ||
+                    e.tool_call_names[k] != cm.tool_calls[k].name ||
+                    e.tool_call_args_canonical[k] != incoming_args_canonical[k]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            if (e.content_trimmed != in_content) continue;
+            if (in_reason != e.reasoning_trimmed && !in_reason.empty()) continue;
+            cm.raw_assistant_tokens = e.raw_tokens;
+            cm.raw_assistant_tokens_no_reasoning = e.raw_tokens_no_reasoning;
+            return;
+        } else {
+            if (!e.tool_call_ids.empty()) continue;
+            if (in_content.empty() || e.content_trimmed != in_content) continue;
+            if (in_reason == e.reasoning_trimmed) {
+                cm.raw_assistant_tokens = e.raw_tokens;
+                cm.raw_assistant_tokens_no_reasoning = e.raw_tokens_no_reasoning;
+                return;
+            }
+            if (in_reason.empty()) {
+                cm.raw_assistant_tokens_no_reasoning = e.raw_tokens_no_reasoning;
+                return;
+            }
+        }
+    }
+}
+
+void HttpServer::record_cached_assistant_turn(ReasoningEffort effort,
+                                              const GenerationResult& res,
+                                              const std::string& visible_content,
+                                              const std::vector<std::string>& tc_ids,
+                                              const std::vector<std::string>& tc_names,
+                                              const std::vector<std::string>& tc_args_json) {
+    if (res.finish_reason == "abort" || res.generated_tokens.empty()) return;
+
+    CachedAssistantTurn e;
+    e.tool_call_ids = tc_ids;
+    e.tool_call_names = tc_names;
+    e.tool_call_args_canonical.reserve(tc_args_json.size());
+    for (const auto& a : tc_args_json) {
+        e.tool_call_args_canonical.push_back(canonicalize_json_str(a));
+    }
+    e.content_trimmed = trim_ascii(visible_content);
+    e.reasoning_trimmed = trim_ascii(res.reasoning_content);
+
+    e.raw_tokens.reserve(res.generated_tokens.size() + 2);
+    e.raw_tokens.push_back(tokenizer_.think_start_id());
+    if (effort == ReasoningEffort::Off) {
+        e.raw_tokens.push_back(tokenizer_.think_end_id());
+    }
+    e.raw_tokens.insert(e.raw_tokens.end(), res.generated_tokens.begin(), res.generated_tokens.end());
+
+    // Build reasoning-stripped variant (<think></think> + tokens after </think>) for turns before last_user
+    for (size_t i = 1; i < e.raw_tokens.size(); ++i) {
+        if (e.raw_tokens[i] == tokenizer_.think_end_id()) {
+            e.raw_tokens_no_reasoning.reserve(2 + (e.raw_tokens.size() - (i + 1)));
+            e.raw_tokens_no_reasoning.push_back(tokenizer_.think_start_id());
+            e.raw_tokens_no_reasoning.push_back(tokenizer_.think_end_id());
+            e.raw_tokens_no_reasoning.insert(e.raw_tokens_no_reasoning.end(),
+                                             e.raw_tokens.begin() + (ptrdiff_t)(i + 1),
+                                             e.raw_tokens.end());
+            break;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(turn_cache_mu_);
+    turn_cache_.push_back(std::move(e));
+    while (turn_cache_.size() > kMaxCachedTurns) {
+        turn_cache_.pop_front();
+    }
+}
+
 void HttpServer::handle_client(int fd) {
     struct FdGuard { int f; ~FdGuard() { if (f >= 0) ::close(f); } } guard{fd};
 
@@ -643,6 +738,7 @@ void HttpServer::handle_client(int fd) {
                 if (m.has("tool_call_id") && m.get("tool_call_id").is_str()) {
                     cm.tool_call_id = m.get("tool_call_id").as_str();
                 }
+                std::vector<std::string> incoming_args_canonical;
                 if (m.has("tool_calls") && m.get("tool_calls").is_arr()) {
                     for (const auto& tcj : m.get("tool_calls").aval) {
                         if (!tcj.is_obj()) continue;
@@ -652,12 +748,16 @@ void HttpServer::handle_client(int fd) {
                                          ? tcj.get("function") : tcj;
                         tc.name = fn.get("name").as_str();
                         Json args_obj;
+                        std::string raw_args_str;
                         if (fn.has("arguments")) {
                             const auto& a = fn.get("arguments");
                             if (a.is_obj()) {
                                 args_obj = a;
-                            } else if (a.is_str() && !trim_ascii(a.as_str()).empty()) {
-                                Json::parse(a.as_str(), args_obj);
+                            } else if (a.is_str()) {
+                                raw_args_str = a.as_str();
+                                if (!trim_ascii(raw_args_str).empty()) {
+                                    Json::parse(raw_args_str, args_obj);
+                                }
                             }
                         }
                         if (args_obj.is_obj()) {
@@ -666,9 +766,14 @@ void HttpServer::handle_client(int fd) {
                                 tc.params.push_back({kv.first, std::move(val_str)});
                             }
                         }
-                        if (!tc.name.empty()) cm.tool_calls.push_back(std::move(tc));
+                        if (!tc.name.empty()) {
+                            incoming_args_canonical.push_back(
+                                args_obj.is_obj() ? args_obj.dump() : canonicalize_json_str(raw_args_str));
+                            cm.tool_calls.push_back(std::move(tc));
+                        }
                     }
                 }
+                resolve_cached_assistant_turn(cm, incoming_args_canonical);
                 msgs.push_back(std::move(cm));
             }
             if (msgs.empty()) {
@@ -880,6 +985,7 @@ void HttpServer::handle_client(int fd) {
             };
 
             StreamToolParser tool_parser{tool_schemas, rid, "", false, {}};
+            std::string streamed_clean_text;
 
             greq.on_delta = [&](const std::string& content_d, const std::string& reasoning_d) -> bool {
                 if (!is_chat) {
@@ -907,12 +1013,14 @@ void HttpServer::handle_client(int fd) {
                         return tool_parser.feed(
                             content_d,
                             [&](const std::string& txt) -> bool {
+                                streamed_clean_text += txt;
                                 Json delta = Json::object();
                                 delta["content"] = txt;
                                 return send_sse_delta(delta);
                             },
                             send_sse_tool_call);
                     } else {
+                        streamed_clean_text += content_d;
                         Json delta = Json::object();
                         delta["content"] = content_d;
                         return send_sse_delta(delta);
@@ -925,6 +1033,7 @@ void HttpServer::handle_client(int fd) {
             if (is_chat && has_tools && res.finish_reason != "abort") {
                 tool_parser.finish(
                     [&](const std::string& txt) -> bool {
+                        streamed_clean_text += txt;
                         Json delta = Json::object();
                         delta["content"] = txt;
                         return send_sse_delta(delta);
@@ -933,6 +1042,18 @@ void HttpServer::handle_client(int fd) {
             }
             if (is_chat && !tool_parser.calls.empty() && res.finish_reason == "stop") {
                 res.finish_reason = "tool_calls";
+            }
+            if (is_chat && res.finish_reason != "abort") {
+                std::vector<std::string> tc_ids, tc_names, tc_args;
+                tc_ids.reserve(tool_parser.calls.size());
+                tc_names.reserve(tool_parser.calls.size());
+                tc_args.reserve(tool_parser.calls.size());
+                for (const auto& tc : tool_parser.calls) {
+                    tc_ids.push_back(tc.id);
+                    tc_names.push_back(tc.name);
+                    tc_args.push_back(tc.arguments_json);
+                }
+                record_cached_assistant_turn(effort, res, streamed_clean_text, tc_ids, tc_names, tc_args);
             }
 
             // Final chunk with finish_reason + usage + timings
@@ -987,6 +1108,18 @@ void HttpServer::handle_client(int fd) {
                 parsed_calls = std::move(tool_parser.calls);
                 if (res.finish_reason == "stop") res.finish_reason = "tool_calls";
             }
+        }
+        if (is_chat && res.finish_reason != "abort") {
+            std::vector<std::string> tc_ids, tc_names, tc_args;
+            tc_ids.reserve(parsed_calls.size());
+            tc_names.reserve(parsed_calls.size());
+            tc_args.reserve(parsed_calls.size());
+            for (const auto& tc : parsed_calls) {
+                tc_ids.push_back(tc.id);
+                tc_names.push_back(tc.name);
+                tc_args.push_back(tc.arguments_json);
+            }
+            record_cached_assistant_turn(effort, res, final_content, tc_ids, tc_names, tc_args);
         }
 
         Json out = Json::object();

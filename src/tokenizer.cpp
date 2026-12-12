@@ -523,24 +523,31 @@ std::vector<int32_t> Qwen4Tokenizer::format_chat(const std::vector<ChatMessage>&
         ids.push_back(im_start_id_);
         push_ord(role + "\n");
         if (role == "assistant") {
-            std::string reasoning = (i >= last_user) ? trim_ws(m.reasoning_content) : "";
-            std::string content   = trim_ws(m.content);
-            ids.push_back(think_start_id_);
-            if (!reasoning.empty()) {
-                push_ord(reasoning);
-            }
-            ids.push_back(think_end_id_);
-            if (!content.empty()) {
-                push_ord(content);
-            }
-            for (const auto& tc : m.tool_calls) {
-                ids.push_back(tool_call_start_id_);
-                push_ord("\n<function=" + tc.name + ">\n");
-                for (const auto& kv : tc.params) {
-                    push_ord("<parameter=" + kv.first + ">\n" + kv.second + "\n</parameter>\n");
+            const auto& raw = (i >= last_user)
+                ? m.raw_assistant_tokens
+                : m.raw_assistant_tokens_no_reasoning;
+            if (!raw.empty()) {
+                ids.insert(ids.end(), raw.begin(), raw.end());
+            } else {
+                std::string reasoning = (i >= last_user) ? trim_ws(m.reasoning_content) : "";
+                std::string content   = trim_ws(m.content);
+                ids.push_back(think_start_id_);
+                if (!reasoning.empty()) {
+                    push_ord(reasoning);
                 }
-                push_ord("</function>\n");
-                ids.push_back(tool_call_end_id_);
+                ids.push_back(think_end_id_);
+                if (!content.empty()) {
+                    push_ord(content);
+                }
+                for (const auto& tc : m.tool_calls) {
+                    ids.push_back(tool_call_start_id_);
+                    push_ord("\n<function=" + tc.name + ">\n");
+                    for (const auto& kv : tc.params) {
+                        push_ord("<parameter=" + kv.first + ">\n" + kv.second + "\n</parameter>\n");
+                    }
+                    push_ord("</function>\n");
+                    ids.push_back(tool_call_end_id_);
+                }
             }
         } else if (role == "tool") {
             push_ord(m.content);
